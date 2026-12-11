@@ -13,6 +13,7 @@ from onnx import TensorProto, helper
 
 from cv_edge_sdk.export import evaluate_precision_gate, export_openvino_ir
 from cv_edge_sdk.inference import (
+    OpenVinoTensorRunner,
     TensorRunner,
     check_param_budget,
     count_onnx_params,
@@ -112,11 +113,17 @@ def test_onnx_vs_openvino_parity_and_ir_export(tmp_path: Path) -> None:
     assert meta["output_names"] == ["output0"]
 
     ort_runner = create_tensor_runner(onnx_path, "onnx_cpu")
-    ov_runner = create_tensor_runner(ov_xml, "openvino_cpu", cache_dir=tmp_path / "ov_cache")
+    # Pin fp32: OpenVINO's CPU plugin defaults to bf16 inference on CPUs with AVX512-BF16/AMX
+    # (some GitHub runners), which costs ~3 significant digits and breaks fp32 parity.
+    ov_runner = create_tensor_runner(
+        ov_xml, "openvino_cpu", cache_dir=tmp_path / "ov_cache", ov_inference_precision="f32"
+    )
     assert isinstance(ort_runner, TensorRunner)
     assert isinstance(ov_runner, TensorRunner)
     assert ort_runner.backend_name == "onnx_cpu"
     assert ov_runner.backend_name == "openvino_cpu"
+    assert isinstance(ov_runner, OpenVinoTensorRunner)
+    assert ov_runner.inference_precision == "f32"
 
     rng = np.random.default_rng(7)
     batch = rng.random((1, 3, 16, 16), dtype=np.float32)
@@ -129,7 +136,9 @@ def test_onnx_vs_openvino_parity_and_ir_export(tmp_path: Path) -> None:
 def test_openvino_prepostprocessor_and_onnx_letterbox_parity(tmp_path: Path) -> None:
     onnx_path = _make_yolo_stub_onnx(tmp_path / "yolo_stub.onnx", hw=64, num_classes=4)
     ort_runner = create_tensor_runner(onnx_path, "onnx_cpu")
-    ov_runner = create_tensor_runner(onnx_path, "openvino_cpu", cache_dir=tmp_path / "ov_cache_2")
+    ov_runner = create_tensor_runner(
+        onnx_path, "openvino_cpu", cache_dir=tmp_path / "ov_cache_2", ov_inference_precision="f32"
+    )
 
     frame_bgr = np.full((64, 128, 3), 120, dtype=np.uint8)
     b1, c1, k1 = ort_runner.infer_bgr_letterbox(  # type: ignore[attr-defined]

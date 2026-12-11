@@ -174,6 +174,7 @@ def create_tensor_runner(
     device: str = "cuda:0",
     require_cuda: bool = False,
     cache_dir: Path | str | None = None,
+    ov_inference_precision: Literal["f32", "bf16", "f16"] | None = None,
     verify_sha256: bool = True,
     strict_meta: bool = False,
     registry: ErrorRegistry | None = None,
@@ -209,6 +210,7 @@ def create_tensor_runner(
             cache_dir=cache_dir,
             param_cap=param_cap,
             max_onnx_mb=max_onnx_mb,
+            inference_precision=ov_inference_precision,
             registry=registry,
         )
     if backend in ("trt_fp16", "trt_int8"):
