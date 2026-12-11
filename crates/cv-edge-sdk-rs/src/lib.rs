@@ -1,0 +1,573 @@
+//! PyO3 0.28 bindings exposing PyRustUnifiedTracker and PyRustVectorGallery.
+
+pub mod cbiou;
+pub mod gallery;
+pub mod kalman;
+pub mod lsap;
+pub mod tracker;
+
+use std::collections::HashMap;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyList, PySequence};
+
+use gallery::RustVectorGallery;
+use kalman::KalmanConfig;
+use tracker::{DetectionInput, RustUnifiedTracker, TrackerConfig};
+
+type TrackOutputTuple = (
+    i64,
+    (f64, f64, f64, f64),
+    f64,
+    i64,
+    usize,
+    usize,
+    usize,
+    (f64, f64),
+    bool,
+);
+type ClosedTrackTuple = (i64, i64, i64, i64, usize);
+type GalleryHitTuple = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Option<String>,
+    f64,
+    (f64, f64),
+    Option<Vec<f32>>,
+    Option<Vec<f32>>,
+);
+type SearchHitTuple = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Option<String>,
+    f64,
+    (f64, f64),
+);
+
+fn extract_strict_f64(obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<f64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!("{ctx}: bool is not allowed")));
+    }
+    let val: f64 = obj.extract()?;
+    if !val.is_finite() {
+        return Err(PyValueError::new_err(format!("{ctx}: value must be finite")));
+    }
+    Ok(val)
+}
+
+fn extract_strict_i64(obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<i64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!("{ctx}: bool is not allowed")));
+    }
+    obj.extract()
+}
+
+fn dict_get_f64(d: &Bound<'_, PyDict>, key: &str, default: f64) -> PyResult<f64> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => extract_strict_f64(&v, key),
+        _ => Ok(default),
+    }
+}
+
+fn dict_get_usize(d: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => {
+            if v.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(format!("{key}: bool not allowed")));
+            }
+            v.extract()
+        }
+        _ => Ok(default),
+    }
+}
+
+fn dict_get_bool(d: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<bool> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => v.extract(),
+        _ => Ok(default),
+    }
+}
+
+fn parse_kalman_config(d: &Bound<'_, PyDict>) -> PyResult<KalmanConfig> {
+    let def = KalmanConfig::default();
+    Ok(KalmanConfig {
+        sigma_p: dict_get_f64(d, "sigma_p", def.sigma_p)?,
+        sigma_s: dict_get_f64(d, "sigma_s", def.sigma_s)?,
+        sigma_qp: dict_get_f64(d, "sigma_qp", def.sigma_qp)?,
+        sigma_qs: dict_get_f64(d, "sigma_qs", def.sigma_qs)?,
+        sigma_qv: dict_get_f64(d, "sigma_qv", def.sigma_qv)?,
+        sigma_qvs: dict_get_f64(d, "sigma_qvs", def.sigma_qvs)?,
+        use_nsa_kalman: dict_get_bool(d, "use_nsa_kalman", def.use_nsa_kalman)?,
+        nsa_alpha_min: dict_get_f64(d, "nsa_alpha_min", def.nsa_alpha_min)?,
+        nsa_alpha_max: dict_get_f64(d, "nsa_alpha_max", def.nsa_alpha_max)?,
+        coasting_velocity_damping: dict_get_f64(
+            d,
+            "coasting_velocity_damping",
+            def.coasting_velocity_damping,
+        )?,
+    })
+}
+
+fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
+    let def = TrackerConfig::default();
+    let kalman = match d.get_item("kalman")? {
+        Some(k) if !k.is_none() => parse_kalman_config(k.cast::<PyDict>()?)?,
+        _ => def.kalman,
+    };
+    let buffer_seconds: Option<f64> = match d.get_item("buffer_seconds")? {
+        Some(v) if !v.is_none() => Some(extract_strict_f64(&v, "buffer_seconds")?),
+        _ => None,
+    };
+    let size_ratio_max: Option<f64> = match d.get_item("size_ratio_max")? {
+        Some(v) if !v.is_none() => Some(extract_strict_f64(&v, "size_ratio_max")?),
+        _ => None,
+    };
+    let class_compat_groups: Option<HashMap<i64, i64>> = match d.get_item("class_compat_groups")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+    let degenerate_skip = match d.get_item("degenerate_box_policy")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? != "raise",
+        _ => def.degenerate_skip,
+    };
+
+    Ok(TrackerConfig {
+        high_conf: dict_get_f64(d, "high_conf", def.high_conf)?,
+        conf_low: dict_get_f64(d, "conf_low", def.conf_low)?,
+        activation_thres: dict_get_f64(d, "activation_thres", def.activation_thres)?,
+        min_consecutive_frames: dict_get_usize(
+            d,
+            "min_consecutive_frames",
+            def.min_consecutive_frames,
+        )?,
+        instant_confirm_conf: dict_get_f64(d, "instant_confirm_conf", def.instant_confirm_conf)?,
+        fast_confirm_conf: dict_get_f64(d, "fast_confirm_conf", def.fast_confirm_conf)?,
+        tentative_max_miss: dict_get_usize(d, "tentative_max_miss", def.tentative_max_miss)?,
+        tentative_iou_threshold: dict_get_f64(
+            d,
+            "tentative_iou_threshold",
+            def.tentative_iou_threshold,
+        )?,
+        stage3_max_tsu: dict_get_usize(d, "stage3_max_tsu", def.stage3_max_tsu)?,
+        lost_track_buffer_frames: dict_get_usize(
+            d,
+            "lost_track_buffer_frames",
+            def.lost_track_buffer_frames,
+        )?,
+        frame_rate: dict_get_f64(d, "frame_rate", def.frame_rate)?,
+        buffer_seconds,
+        beta_1: dict_get_f64(d, "beta_1", def.beta_1)?,
+        b_base: dict_get_f64(d, "b_base", def.b_base)?,
+        min_biou_s1: dict_get_f64(d, "min_biou_s1", def.min_biou_s1)?,
+        min_biou_s2: dict_get_f64(d, "min_biou_s2", def.min_biou_s2)?,
+        min_biou_s3: dict_get_f64(d, "min_biou_s3", def.min_biou_s3)?,
+        occlusion_iou_threshold: dict_get_f64(
+            d,
+            "occlusion_iou_threshold",
+            def.occlusion_iou_threshold,
+        )?,
+        kalman,
+        allocate_id_on_confirm: dict_get_bool(
+            d,
+            "allocate_id_on_confirm",
+            def.allocate_id_on_confirm,
+        )?,
+        enable_stage3_ext: dict_get_bool(d, "enable_stage3_ext", def.enable_stage3_ext)?,
+        enable_stage4_low: dict_get_bool(d, "enable_stage4_low", def.enable_stage4_low)?,
+        enable_class_voting: dict_get_bool(d, "enable_class_voting", def.enable_class_voting)?,
+        enable_dup_suppression: dict_get_bool(
+            d,
+            "enable_dup_suppression",
+            def.enable_dup_suppression,
+        )?,
+        enable_spawn_guard: dict_get_bool(d, "enable_spawn_guard", def.enable_spawn_guard)?,
+        clip_to_frame: dict_get_bool(d, "clip_to_frame", def.clip_to_frame)?,
+        emit_coasting_on_predict_only: dict_get_bool(
+            d,
+            "emit_coasting_on_predict_only",
+            def.emit_coasting_on_predict_only,
+        )?,
+        degenerate_skip,
+        perspective_enabled: dict_get_bool(d, "perspective_enabled", def.perspective_enabled)?,
+        y_horizon: dict_get_f64(d, "y_horizon", def.y_horizon)?,
+        y_near: dict_get_f64(d, "y_near", def.y_near)?,
+        ocm_weight: dict_get_f64(d, "ocm_weight", def.ocm_weight)?,
+        lost_vel_damping: dict_get_f64(d, "lost_vel_damping", def.lost_vel_damping)?,
+        enable_oru: dict_get_bool(d, "enable_oru", def.enable_oru)?,
+        direction_gate_enabled: dict_get_bool(
+            d,
+            "direction_gate_enabled",
+            def.direction_gate_enabled,
+        )?,
+        min_direction_speed_px: dict_get_f64(
+            d,
+            "min_direction_speed_px",
+            def.min_direction_speed_px,
+        )?,
+        cos_thres: dict_get_f64(d, "cos_thres", def.cos_thres)?,
+        cross_class_matching: dict_get_bool(
+            d,
+            "cross_class_matching",
+            def.cross_class_matching,
+        )?,
+        cross_class_min_biou: dict_get_f64(d, "cross_class_min_biou", def.cross_class_min_biou)?,
+        class_compat_groups,
+        size_ratio_max,
+        spawn_overlap_iou_max: dict_get_f64(
+            d,
+            "spawn_overlap_iou_max",
+            def.spawn_overlap_iou_max,
+        )?,
+        dup_track_iou_thres: dict_get_f64(d, "dup_track_iou_thres", def.dup_track_iou_thres)?,
+        dup_track_nested_iou: dict_get_f64(d, "dup_track_nested_iou", def.dup_track_nested_iou)?,
+        dup_track_nested_iomin: dict_get_f64(
+            d,
+            "dup_track_nested_iomin",
+            def.dup_track_nested_iomin,
+        )?,
+    })
+}
+
+fn parse_warp(affine_warp: Option<&Bound<'_, PyAny>>) -> PyResult<Option<[[f64; 3]; 2]>> {
+    let Some(w_obj) = affine_warp else {
+        return Ok(None);
+    };
+    if w_obj.is_none() {
+        return Ok(None);
+    }
+    let rows = w_obj.cast::<PySequence>()?;
+    if rows.len()? != 2 {
+        return Err(PyValueError::new_err("affine_warp must have shape (2, 3)"));
+    }
+    let mut mat = [[0.0_f64; 3]; 2];
+    for (r, row_slot) in mat.iter_mut().enumerate() {
+        let row_obj = rows.get_item(r)?;
+        let cols = row_obj.cast::<PySequence>()?;
+        if cols.len()? != 3 {
+            return Err(PyValueError::new_err("affine_warp must have shape (2, 3)"));
+        }
+        for (c, cell) in row_slot.iter_mut().enumerate() {
+            *cell = extract_strict_f64(&cols.get_item(c)?, "affine_warp")?;
+        }
+    }
+    Ok(Some(mat))
+}
+
+fn parse_float_vec(seq_obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<Vec<f64>> {
+    let seq = seq_obj.cast::<PySequence>()?;
+    let n = seq.len()?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let item = seq.get_item(i)?;
+        out.push(extract_strict_f64(&item, ctx)?);
+    }
+    Ok(out)
+}
+
+#[pyclass]
+pub struct PyRustUnifiedTracker {
+    inner: RustUnifiedTracker,
+}
+
+#[pymethods]
+impl PyRustUnifiedTracker {
+    #[new]
+    #[pyo3(signature = (config=None))]
+    fn new(config: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let cfg = match config {
+            Some(d) => parse_tracker_config(d)?,
+            None => TrackerConfig::default(),
+        };
+        Ok(Self {
+            inner: RustUnifiedTracker::new(cfg),
+        })
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    #[pyo3(signature = (detections, frame_idx, ts_ms, frame_wh=None, affine_warp=None))]
+    fn update(
+        &mut self,
+        detections: &Bound<'_, PyList>,
+        frame_idx: i64,
+        ts_ms: i64,
+        frame_wh: Option<(i64, i64)>,
+        affine_warp: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<TrackOutputTuple>> {
+        let mut parsed = Vec::with_capacity(detections.len());
+        for (idx, item) in detections.iter().enumerate() {
+            let tup = item.cast::<PySequence>()?;
+            if tup.len()? != 3 {
+                return Err(PyValueError::new_err(format!(
+                    "CV_TRACK_001: Detection[{idx}] must be (xyxy, conf, class_id)"
+                )));
+            }
+            let box_seq_obj = tup.get_item(0)?;
+            let box_seq = box_seq_obj.cast::<PySequence>()?;
+            if box_seq.len()? != 4 {
+                return Err(PyValueError::new_err(format!(
+                    "CV_TRACK_001: Detection[{idx}] xyxy must have length 4"
+                )));
+            }
+            let xyxy = [
+                extract_strict_f64(&box_seq.get_item(0)?, "CV_TRACK_001: xyxy[0]")?,
+                extract_strict_f64(&box_seq.get_item(1)?, "CV_TRACK_001: xyxy[1]")?,
+                extract_strict_f64(&box_seq.get_item(2)?, "CV_TRACK_001: xyxy[2]")?,
+                extract_strict_f64(&box_seq.get_item(3)?, "CV_TRACK_001: xyxy[3]")?,
+            ];
+            let conf = extract_strict_f64(&tup.get_item(1)?, "CV_TRACK_001: conf")?;
+            let class_id = extract_strict_i64(&tup.get_item(2)?, "CV_TRACK_001: class_id")?;
+            parsed.push(DetectionInput {
+                xyxy,
+                conf,
+                class_id,
+            });
+        }
+        let warp = parse_warp(affine_warp)?;
+        let out = self
+            .inner
+            .update(parsed, frame_idx, ts_ms, frame_wh, warp)
+            .map_err(PyValueError::new_err)?;
+        Ok(out
+            .into_iter()
+            .map(|r| {
+                (
+                    r.track_id,
+                    (r.xyxy[0], r.xyxy[1], r.xyxy[2], r.xyxy[3]),
+                    r.conf,
+                    r.class_id,
+                    r.age_frames,
+                    r.time_since_update,
+                    r.hits,
+                    (r.foot_xy[0], r.foot_xy[1]),
+                    r.is_occluded,
+                )
+            })
+            .collect())
+    }
+
+    #[pyo3(signature = (frame_idx, ts_ms, frame_wh=None, is_stride_skip=false, affine_warp=None))]
+    fn predict_only(
+        &mut self,
+        frame_idx: i64,
+        ts_ms: i64,
+        frame_wh: Option<(i64, i64)>,
+        is_stride_skip: bool,
+        affine_warp: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<TrackOutputTuple>> {
+        let warp = parse_warp(affine_warp)?;
+        let out = self
+            .inner
+            .predict_only(frame_idx, ts_ms, frame_wh, is_stride_skip, warp);
+        Ok(out
+            .into_iter()
+            .map(|r| {
+                (
+                    r.track_id,
+                    (r.xyxy[0], r.xyxy[1], r.xyxy[2], r.xyxy[3]),
+                    r.conf,
+                    r.class_id,
+                    r.age_frames,
+                    r.time_since_update,
+                    r.hits,
+                    (r.foot_xy[0], r.foot_xy[1]),
+                    r.is_occluded,
+                )
+            })
+            .collect())
+    }
+
+    fn pop_closed_tracks(&mut self) -> Vec<ClosedTrackTuple> {
+        self.inner
+            .pop_closed_tracks()
+            .into_iter()
+            .map(|c| {
+                (
+                    c.track_id,
+                    c.class_id,
+                    c.start_ts_ms,
+                    c.end_ts_ms,
+                    c.total_frames,
+                )
+            })
+            .collect()
+    }
+
+    fn flush_closed(&mut self) -> Vec<ClosedTrackTuple> {
+        self.inner
+            .flush_closed()
+            .into_iter()
+            .map(|c| {
+                (
+                    c.track_id,
+                    c.class_id,
+                    c.start_ts_ms,
+                    c.end_ts_ms,
+                    c.total_frames,
+                )
+            })
+            .collect()
+    }
+}
+
+#[pyclass]
+pub struct PyRustVectorGallery {
+    inner: RustVectorGallery,
+}
+
+#[pymethods]
+impl PyRustVectorGallery {
+    #[new]
+    #[pyo3(signature = (dim=512, max_entries=None))]
+    fn new(dim: usize, max_entries: Option<usize>) -> PyResult<Self> {
+        let inner = RustVectorGallery::new(dim, max_entries).map_err(PyValueError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (uid, global_id, camera_id, class_label, t_start_ms, t_end_ms, emb, alt_emb=None, part_vis=(1.0, 1.0), exact_key=None))]
+    fn upsert(
+        &mut self,
+        uid: String,
+        global_id: String,
+        camera_id: String,
+        class_label: String,
+        t_start_ms: i64,
+        t_end_ms: i64,
+        emb: &Bound<'_, PyAny>,
+        alt_emb: Option<&Bound<'_, PyAny>>,
+        part_vis: (f64, f64),
+        exact_key: Option<String>,
+    ) -> PyResult<()> {
+        let emb_vec = parse_float_vec(emb, "CV_MTMC_001: emb")?;
+        let alt_vec = match alt_emb {
+            Some(a) if !a.is_none() => Some(parse_float_vec(a, "CV_MTMC_001: alt_emb")?),
+            _ => None,
+        };
+        self.inner
+            .upsert(
+                uid,
+                global_id,
+                camera_id,
+                class_label,
+                t_start_ms,
+                t_end_ms,
+                emb_vec,
+                alt_vec,
+                part_vis,
+                exact_key,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (exact_key, class_label=None, include_embeddings=false))]
+    fn lookup_exact_key(
+        &self,
+        exact_key: &str,
+        class_label: Option<&str>,
+        include_embeddings: bool,
+    ) -> Vec<GalleryHitTuple> {
+        self.inner
+            .lookup_exact_key(exact_key, class_label, include_embeddings)
+            .into_iter()
+            .map(|h| {
+                (
+                    h.uid,
+                    h.global_id,
+                    h.camera_id,
+                    h.class_label,
+                    h.t_start_ms,
+                    h.t_end_ms,
+                    h.exact_key,
+                    h.sim,
+                    h.part_vis,
+                    h.emb,
+                    h.alt_emb,
+                )
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (query_emb, top_k=10, class_label=None, allowed_classes=None, exclude_camera_id=None, exclude_uids=None, min_t_ms=None, max_t_ms=None, min_sim=0.0, part_vis_q=(1.0, 1.0)))]
+    fn search(
+        &self,
+        query_emb: &Bound<'_, PyAny>,
+        top_k: usize,
+        class_label: Option<&str>,
+        allowed_classes: Option<Vec<String>>,
+        exclude_camera_id: Option<&str>,
+        exclude_uids: Option<Vec<String>>,
+        min_t_ms: Option<i64>,
+        max_t_ms: Option<i64>,
+        min_sim: f64,
+        part_vis_q: (f64, f64),
+    ) -> PyResult<Vec<SearchHitTuple>> {
+        let q_vec = parse_float_vec(query_emb, "CV_MTMC_001: query_emb")?;
+        let hits = self
+            .inner
+            .search(
+                q_vec,
+                top_k,
+                class_label,
+                allowed_classes.as_deref(),
+                exclude_camera_id,
+                exclude_uids.as_deref(),
+                min_t_ms,
+                max_t_ms,
+                min_sim,
+                part_vis_q,
+            )
+            .map_err(PyValueError::new_err)?;
+        Ok(hits
+            .into_iter()
+            .map(|h| {
+                (
+                    h.uid,
+                    h.global_id,
+                    h.camera_id,
+                    h.class_label,
+                    h.t_start_ms,
+                    h.t_end_ms,
+                    h.exact_key,
+                    h.sim,
+                    h.part_vis,
+                )
+            })
+            .collect())
+    }
+
+    fn rebind_global_id(&mut self, old_global_id: &str, new_global_id: &str) -> usize {
+        self.inner.rebind_global_id(old_global_id, new_global_id)
+    }
+
+    fn delete_by_uids(&mut self, uids: Vec<String>) -> usize {
+        self.inner.delete_by_uids(&uids)
+    }
+
+    fn evict_older_than(&mut self, cutoff_ms: i64) -> usize {
+        self.inner.evict_older_than(cutoff_ms)
+    }
+}
+
+#[pymodule]
+fn cv_edge_sdk_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyRustUnifiedTracker>()?;
+    m.add_class::<PyRustVectorGallery>()?;
+    Ok(())
+}

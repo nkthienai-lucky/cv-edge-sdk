@@ -1,0 +1,287 @@
+"""Lazy keyframe quality gate for Re-ID and LPR crop selection."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class LazyQualityGateConfig(BaseModel):
+    """Taxonomy-agnostic configuration for LazyQualityGate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_area_by_class: dict[str, float] = Field(default_factory=dict)
+    area_ref_by_class: dict[str, float] = Field(default_factory=dict)
+    default_min_area: float = Field(default=900.0, ge=0.0)
+    default_area_ref: float = Field(default=8000.0, gt=0.0)
+    edge_margin_px: float = Field(default=8.0, ge=0.0)
+    min_sharpness: float = Field(default=15.0, ge=0.0)
+    max_overlap_iou: float = Field(default=0.60, ge=0.0, le=1.0)
+    occlusion_threshold: float = Field(default=0.40, ge=0.0, le=1.0)
+    viewpoint_shift_deg: float = Field(default=25.0, ge=0.0)
+    aspect_shift_ratio: float = Field(default=0.30, ge=0.0)
+    refresh_interval_frames: int = Field(default=12, ge=1)
+    exit_rois: list[tuple[str, list[tuple[float, float]]]] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class KeyframeCandidate:
+    """Selected Re-ID keyframe candidate with quality score and part visibility."""
+
+    track_id: int
+    class_label: str
+    frame_idx: int
+    ts_ms: int
+    xyxy: tuple[float, float, float, float]
+    quality: float
+    reason: str
+    part_vis: tuple[float, float]
+    roi_id: str | None = None
+
+
+@dataclass(slots=True)
+class _TrackGateState:
+    last_frame_idx: int
+    best_quality: float
+    last_aspect: float
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 1e-9 else 0.0
+
+
+def _point_in_poly(pt: tuple[float, float], poly: Sequence[tuple[float, float]]) -> bool:
+    if len(poly) < 3:
+        return False
+    x, y = pt
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _estimate_part_vis(
+    box: tuple[float, float, float, float],
+    other_boxes: Sequence[tuple[float, float, float, float]],
+) -> tuple[float, float]:
+    x1, y1, x2, y2 = box
+    ymid = 0.5 * (y1 + y2)
+    top_half = (x1, y1, x2, ymid)
+    bot_half = (x1, ymid, x2, y2)
+    top_area = max(1e-6, (x2 - x1) * (ymid - y1))
+    bot_area = max(1e-6, (x2 - x1) * (y2 - ymid))
+
+    max_top_occ = 0.0
+    max_bot_occ = 0.0
+    for ob in other_boxes:
+        tx = max(0.0, min(top_half[2], ob[2]) - max(top_half[0], ob[0]))
+        ty = max(0.0, min(top_half[3], ob[3]) - max(top_half[1], ob[1]))
+        max_top_occ = max(max_top_occ, (tx * ty) / top_area)
+
+        bx = max(0.0, min(bot_half[2], ob[2]) - max(bot_half[0], ob[0]))
+        by = max(0.0, min(bot_half[3], ob[3]) - max(bot_half[1], ob[1]))
+        max_bot_occ = max(max_bot_occ, (bx * by) / bot_area)
+
+    return (max(0.0, min(1.0, 1.0 - max_top_occ)), max(0.0, min(1.0, 1.0 - max_bot_occ)))
+
+
+def _crop_sharpness(frame_bgr: np.ndarray, box: tuple[float, float, float, float]) -> float:
+    fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    x1 = max(0, min(fw, int(round(box[0]))))
+    y1 = max(0, min(fh, int(round(box[1]))))
+    x2 = max(0, min(fw, int(round(box[2]))))
+    y2 = max(0, min(fh, int(round(box[3]))))
+    if (x2 - x1) < 4 or (y2 - y1) < 4:
+        return 0.0
+    crop = frame_bgr[y1:y2, x1:x2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+class LazyQualityGate:
+    """Selects high-quality Re-ID keyframes supporting 2-phase (P1) and 1-phase (P2) flows."""
+
+    def __init__(self, config: LazyQualityGateConfig | None = None) -> None:
+        self.config = config if config is not None else LazyQualityGateConfig()
+        self._states: dict[int, _TrackGateState] = {}
+
+    def reset(self) -> None:
+        self._states.clear()
+
+    def on_tracks_closed(self, track_ids: Sequence[int]) -> None:
+        """Remove gate history for closed tracks (P1 2-phase cleanup)."""
+        for tid in track_ids:
+            self._states.pop(int(tid), None)
+
+    def commit_keyframe(
+        self,
+        track_id: int,
+        frame_idx: int,
+        *,
+        quality: float = 0.0,
+        aspect: float = 1.0,
+    ) -> None:
+        """Commit an accepted keyframe after downstream embedding extraction succeeds."""
+        prev = self._states.get(track_id)
+        best_q = max(prev.best_quality, quality) if prev is not None else quality
+        self._states[track_id] = _TrackGateState(
+            last_frame_idx=frame_idx,
+            best_quality=best_q,
+            last_aspect=aspect,
+        )
+
+    def evaluate(
+        self,
+        frame_bgr: np.ndarray,
+        items: Sequence[tuple[int, str, tuple[float, float, float, float]]],
+        *,
+        frame_idx: int,
+        ts_ms: int,
+        extra_boxes: Sequence[tuple[float, float, float, float]] | None = None,
+        sharpness_overrides: Mapping[int, float] | None = None,
+    ) -> list[KeyframeCandidate]:
+        """Evaluate track observations without mutating committed gate state (P1 phase 1)."""
+        cfg = self.config
+        fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        all_boxes = [box for _, _, box in items]
+        if extra_boxes:
+            all_boxes.extend(extra_boxes)
+
+        candidates: list[KeyframeCandidate] = []
+        for idx, (track_id, class_label, box) in enumerate(items):
+            x1, y1, x2, y2 = box
+            w = max(0.0, x2 - x1)
+            h = max(0.0, y2 - y1)
+            area = w * h
+            min_area = cfg.min_area_by_class.get(class_label, cfg.default_min_area)
+            if area < min_area or w <= 1.0 or h <= 1.0:
+                continue
+
+            if (
+                x1 < cfg.edge_margin_px
+                or y1 < cfg.edge_margin_px
+                or x2 > (fw - cfg.edge_margin_px)
+                or y2 > (fh - cfg.edge_margin_px)
+            ):
+                continue
+
+            others = [b for j, b in enumerate(all_boxes) if j != idx]
+            max_iou = max((_box_iou(box, ob) for ob in others), default=0.0)
+            if max_iou > cfg.max_overlap_iou:
+                continue
+
+            sharpness = (
+                float(sharpness_overrides[track_id])
+                if sharpness_overrides is not None and track_id in sharpness_overrides
+                else _crop_sharpness(frame_bgr, box)
+            )
+            if sharpness < cfg.min_sharpness:
+                continue
+
+            part_vis = _estimate_part_vis(box, others)
+            if max(part_vis) < cfg.occlusion_threshold:
+                continue
+
+            area_ref = cfg.area_ref_by_class.get(class_label, cfg.default_area_ref)
+            area_score = min(1.0, area / max(1.0, area_ref))
+            sharp_score = min(1.0, sharpness / max(1.0, cfg.min_sharpness * 4.0))
+            vis_score = 0.5 * (part_vis[0] + part_vis[1])
+            occ_penalty = max(0.0, 1.0 - max_iou)
+            quality = float(
+                0.35 * area_score + 0.30 * sharp_score + 0.25 * vis_score + 0.10 * occ_penalty
+            )
+
+            foot = (0.5 * (x1 + x2), y2)
+            roi_id: str | None = None
+            for rid, poly in cfg.exit_rois:
+                if _point_in_poly(foot, poly):
+                    roi_id = rid
+                    break
+
+            aspect = w / max(1e-6, h)
+            state = self._states.get(track_id)
+            reason: str | None = None
+            if state is None:
+                reason = "initial"
+            elif roi_id is not None:
+                reason = "exit_roi"
+            elif quality >= state.best_quality + 0.08:
+                reason = "quality_improve"
+            elif (
+                abs(aspect - state.last_aspect) / max(1e-6, state.last_aspect)
+                >= cfg.aspect_shift_ratio
+            ):
+                reason = "aspect_shift"
+            elif (frame_idx - state.last_frame_idx) >= cfg.refresh_interval_frames:
+                reason = "periodic_refresh"
+
+            if reason is None:
+                continue
+
+            candidates.append(
+                KeyframeCandidate(
+                    track_id=track_id,
+                    class_label=class_label,
+                    frame_idx=frame_idx,
+                    ts_ms=ts_ms,
+                    xyxy=box,
+                    quality=quality,
+                    reason=reason,
+                    part_vis=part_vis,
+                    roi_id=roi_id,
+                )
+            )
+        return candidates
+
+    def select(
+        self,
+        frame_bgr: np.ndarray,
+        items: Sequence[tuple[int, str, tuple[float, float, float, float]]],
+        *,
+        frame_idx: int,
+        ts_ms: int,
+        auto_commit: bool = True,
+        extra_boxes: Sequence[tuple[float, float, float, float]] | None = None,
+        sharpness_overrides: Mapping[int, float] | None = None,
+    ) -> list[KeyframeCandidate]:
+        """Single-phase P2 helper evaluating and optionally auto-committing keyframes."""
+        selected = self.evaluate(
+            frame_bgr,
+            items,
+            frame_idx=frame_idx,
+            ts_ms=ts_ms,
+            extra_boxes=extra_boxes,
+            sharpness_overrides=sharpness_overrides,
+        )
+        if auto_commit:
+            for cand in selected:
+                w = max(1e-6, cand.xyxy[2] - cand.xyxy[0])
+                h = max(1e-6, cand.xyxy[3] - cand.xyxy[1])
+                self.commit_keyframe(
+                    cand.track_id,
+                    cand.frame_idx,
+                    quality=cand.quality,
+                    aspect=w / h,
+                )
+        return selected

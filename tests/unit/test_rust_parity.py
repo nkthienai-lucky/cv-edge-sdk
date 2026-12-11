@@ -1,0 +1,173 @@
+"""Rust PyO3 (cv_edge_sdk_rs) vs Pure-Python parity tests."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from cv_edge_sdk.observability import AppError
+from cv_edge_sdk.reid import PythonVectorGallery, VectorGallery
+from cv_edge_sdk.tracking import (
+    PythonUnifiedTracker,
+    RawDetection,
+    UnifiedTracker,
+    UnifiedTrackerConfig,
+)
+
+try:
+    import cv_edge_sdk_rs  # noqa: F401
+
+    _HAS_RUST = True
+except ImportError:
+    _HAS_RUST = False
+
+pytestmark = pytest.mark.skipif(not _HAS_RUST, reason="cv_edge_sdk_rs wheel not installed")
+
+
+def _synthetic_detection_sequence() -> list[tuple[int, int, list[RawDetection]]]:
+    seq: list[tuple[int, int, list[RawDetection]]] = []
+    for f in range(35):
+        ts = f * 40
+        dets = [
+            RawDetection(
+                (100.0 + f * 6.0, 120.0 + f * 1.5, 160.0 + f * 6.0, 210.0 + f * 1.5), 0.90, 2
+            ),
+            RawDetection(
+                (400.0 - f * 4.0, 220.0 + f * 2.0, 470.0 - f * 4.0, 300.0 + f * 2.0), 0.82, 12
+            ),
+        ]
+        # Temporarily drop track 1 on frames 10..12 to test coasting + ORU re-association
+        if 10 <= f <= 12:
+            dets = [dets[1]]
+        # Add low-confidence detection on frame 18
+        if f == 18:
+            dets.append(RawDetection((600.0, 300.0, 650.0, 360.0), 0.22, 99))
+        seq.append((f, ts, dets))
+    return seq
+
+
+@pytest.mark.parametrize("preset_name", ["p1_cmc", "p2_perspective"])
+def test_unified_tracker_rust_python_parity(preset_name: str) -> None:
+    if preset_name == "p1_cmc":
+        cfg = UnifiedTrackerConfig.p1_cmc_preset(lost_track_buffer_frames=8)
+    else:
+        cfg = UnifiedTrackerConfig.p2_perspective_preset(
+            lost_track_buffer_frames=8,
+            class_compat_groups={2: 1, 12: 1, 99: 2},
+        )
+
+    py_trk = PythonUnifiedTracker(cfg)
+    rs_trk = UnifiedTracker(cfg, backend="rust")
+    assert rs_trk.backend_name == "rust"
+
+    max_abs_diff = 0.0
+    warp = np.array([[1.0, 0.0, 0.8], [0.0, 1.0, -0.3]], dtype=np.float64)
+
+    for f, ts, dets in _synthetic_detection_sequence():
+        if preset_name == "p2_perspective" and f in (5, 15, 25):
+            py_out = py_trk.predict_only(f, ts, (1280, 720), is_stride_skip=True, affine_warp=warp)
+            rs_out = rs_trk.predict_only(f, ts, (1280, 720), is_stride_skip=True, affine_warp=warp)
+        else:
+            aff = warp if preset_name == "p1_cmc" else None
+            py_out = py_trk.update(dets, f, ts, frame_wh=(1280, 720), affine_warp=aff)
+            rs_out = rs_trk.update(dets, f, ts, frame_wh=(1280, 720), affine_warp=aff)
+
+        assert [o.track_id for o in py_out] == [o.track_id for o in rs_out]
+        assert [o.class_id for o in py_out] == [o.class_id for o in rs_out]
+        for po, ro in zip(py_out, rs_out, strict=True):
+            diff = max(abs(a - b) for a, b in zip(po.xyxy, ro.xyxy, strict=True))
+            max_abs_diff = max(max_abs_diff, diff)
+            assert po.hits == ro.hits
+            assert po.time_since_update == ro.time_since_update
+            assert po.is_occluded == ro.is_occluded
+
+    assert max_abs_diff <= 1e-9
+    assert py_trk.flush_closed() == rs_trk.flush_closed()
+
+
+def test_vector_gallery_rust_python_parity_and_lru() -> None:
+    rng = np.random.default_rng(2026)
+    dim = 512
+    py_gal = PythonVectorGallery(dim=dim, max_entries=60)
+    rs_gal = VectorGallery(dim=dim, max_entries=60, backend="rust")
+    assert rs_gal.backend_name == "rust"
+
+    classes = ["car", "motorbike", "bus", "person"]
+    for i in range(90):
+        vec = rng.standard_normal(dim).astype(np.float32)
+        alt = rng.standard_normal(dim).astype(np.float32) if i % 4 == 0 else None
+        pv = (0.9, 0.25) if i % 5 == 0 else (1.0, 1.0)
+        ek = f"KEY-{i // 3}" if i % 2 == 0 else None
+        args = (f"u{i}", f"g{i // 2}", f"cam{i % 3}", classes[i % 4], i * 100, i * 100 + 50, vec)
+        py_gal.upsert(*args, alt_emb=alt, part_vis=pv, exact_key=ek)
+        rs_gal.upsert(*args, alt_emb=alt, part_vis=pv, exact_key=ek)
+
+    assert len(py_gal) == len(rs_gal) == 60
+
+    q = rng.standard_normal(dim).astype(np.float32)
+    py_hits = py_gal.search(
+        q,
+        top_k=10,
+        allowed_classes=["car", "bus"],
+        exclude_camera_id="cam0",
+        min_t_ms=3200,
+        part_vis_q=(0.95, 0.3),
+    )
+    rs_hits = rs_gal.search(
+        q,
+        top_k=10,
+        allowed_classes=["car", "bus"],
+        exclude_camera_id="cam0",
+        min_t_ms=3200,
+        part_vis_q=(0.95, 0.3),
+    )
+    assert [h.uid for h in py_hits] == [h.uid for h in rs_hits]
+    max_sim_diff = max(abs(a.sim - b.sim) for a, b in zip(py_hits, rs_hits, strict=True))
+    assert max_sim_diff <= 1e-6
+
+    py_class_hits = py_gal.search(
+        q,
+        top_k=5,
+        class_label="car",
+        exclude_uids=["u88", "u84"],
+        min_t_ms=3000,
+        max_t_ms=8000,
+    )
+    rs_class_hits = rs_gal.search(
+        q,
+        top_k=5,
+        class_label="car",
+        exclude_uids=["u88", "u84"],
+        min_t_ms=3000,
+        max_t_ms=8000,
+    )
+    assert [h.uid for h in py_class_hits] == [h.uid for h in rs_class_hits]
+    assert "u88" not in [h.uid for h in rs_class_hits]
+
+    py_ek = py_gal.lookup_exact_key("KEY-24", include_embeddings=True)
+    rs_ek = rs_gal.lookup_exact_key("KEY-24", include_embeddings=True)
+    assert [h.uid for h in py_ek] == [h.uid for h in rs_ek]
+    for pe, re_hit in zip(py_ek, rs_ek, strict=True):
+        assert pe.emb is not None and re_hit.emb is not None
+        assert float(np.max(np.abs(pe.emb - re_hit.emb))) <= 1e-6
+
+    assert py_gal.rebind_global_id("g20", "g_merged") == rs_gal.rebind_global_id("g20", "g_merged")
+    assert py_gal.evict_older_than(4500) == rs_gal.evict_older_than(4500)
+    assert py_gal.delete_by_uids(["u80", "u81"]) == rs_gal.delete_by_uids(["u80", "u81"])
+    assert len(py_gal) == len(rs_gal)
+
+
+def test_rust_backends_strict_input_guards() -> None:
+    rs_trk = UnifiedTracker(UnifiedTrackerConfig(), backend="rust")
+    with pytest.raises(AppError) as trk_exc:
+        rs_trk.update([RawDetection((0.0, 0.0, 10.0, 10.0), True, 0)], 0, 0)  # type: ignore[arg-type]
+    assert trk_exc.value.code_str == "CV_TRACK_001"
+
+    rs_gal = VectorGallery(dim=4, backend="rust")
+    with pytest.raises(AppError) as gal_exc:
+        rs_gal.upsert("u1", "g1", "c1", "car", 0, 10, [0.0, 0.0, 0.0, 0.0])
+    assert gal_exc.value.code_str == "CV_MTMC_001"
+
+    with pytest.raises(AppError) as bool_gal_exc:
+        rs_gal.upsert("u1", "g1", "c1", "car", 0, 10, np.array([True, False, False, False]))
+    assert bool_gal_exc.value.code_str == "CV_MTMC_001"
