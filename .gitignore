@@ -1,0 +1,41 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+dist/
+build/
+*.egg-info/
+
+# Rust / PyO3 build artifacts
+crates/cv-edge-sdk-rs/target/
+*.so
+*.pyd
+*.dll
+
+# Model weights, engines, IR, calibration & runtime outputs
+*.pt
+*.pth
+*.onnx
+*.engine
+*.calib
+*.xml
+*.bin
+runs/
+*.db
+*.db-wal
+*.db-shm
+.ov_cache/
+*.rrd
+*.mp4
+*.mov
+*.avi
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

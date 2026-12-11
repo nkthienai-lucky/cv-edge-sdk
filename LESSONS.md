@@ -1,0 +1,48 @@
+# LESSONS — Kinh nghiệm Kỹ thuật & Nhật ký Sự cố (`cv-edge-sdk`)
+
+> **Quy tắc tách bạch:** Mục 1 (**Pre-Code Research**) ghi các bẫy kỹ thuật đã được kiểm chứng thực tế từ mã nguồn của **Project 1 (`edge-mtmc-tracker`)** và **Project 2 (`smart-traffic-vn`)** trước khi viết code `cv-edge-sdk`. Mục 2 (**Post-Execution Incidents**) chỉ ghi nhận sự cố thực sự xảy ra khi chạy kiểm thử/benchmark trên `cv-edge-sdk` từ `M1` trở đi.
+
+---
+
+## 1. Pre-Code Research (Kế thừa từ kiểm toán mã nguồn P1 & P2)
+
+### `[P1 vs P2 AUDIT]` — Xung đột `ErrorCode` Metadata trên 3 mã lỗi (`CV_MODEL_002`, `CV_MODEL_005`, `CV_API_001`)
+- **Phát hiện thực tế:** So sánh trực tiếp `edge-mtmc-tracker/common/errors.py` và `smart-traffic-vn/src/traffic_vn/errors.py` cho thấy không chỉ 2 mà **3 mã trùng tên nhưng khác `ErrorMeta`**:
+  - `CV_MODEL_002`: P1 là `("P0", retryable=False, None)` · P2 là `("P0", retryable=True, None)`
+  - `CV_MODEL_005`: P1 là `("P2", retryable=True, None)` · P2 là `("P0", retryable=False, None)`
+  - `CV_API_001`: P1 là `("P3", retryable=False, 400)` · P2 là `("P2", retryable=True, 503)`
+- **Thiết kế phòng ngừa:** Không dùng `StrEnum` + `dict` bất biến đóng kín trong SDK. Thay bằng `ErrorRegistry` bất biến theo instance cho phép mỗi ứng dụng kế thừa bộ mã lõi và mở rộng/ghi đè qua `.extend(...)` mà không làm vỡ test của nhau.
+
+### `[P1 vs P2 AUDIT]` — Phân kỳ `StructuredLogger` (`clock` vs `clock_fn`, trường JSON & Regex Scrubbing)
+- **Phát hiện thực tế:** P1 (`common/logging.py`) dùng tham số `clock`, `edge_node_id`, hỗ trợ `trace_id`, nhưng thiếu scrub `_KGAT_RE` (`KGAT_*`) và `kaggle_key`; trong khi P2 (`logging_utils.py`) đổi tên tham số thành `clock_fn`, bỏ `edge_node_id`/`trace_id`, và bổ sung scrub token Kaggle.
+- **Thiết kế phòng ngừa:** SDK chuẩn hóa một chữ ký sạch duy nhất (`clock`, `edge_node_id: str | None = None`, `trace_id: str | None = None` ở `_emit`/methods) cùng bộ `scrub_secrets` **superset** của cả P1 + P2. App P2 khi retrofit ở `M2` dùng wrapper mỏng ánh xạ `clock_fn -> clock` để tránh duy trì tham số trùng lặp trong SDK (Layer 1).
+
+### `[P1 vs P2 AUDIT]` — Đảo ngược Class Taxonomy (`0..5`) & Khác biệt Schema `Detection`/`TrackState`
+- **Phát hiện thực tế:**
+  - P1 (`tracking/types.py`): `0: person, 1: bicycle, 2: car, 3: truck, 4: bus, 5: motorcycle` và dùng vectorized `dataclass` (`xyxy` ndarray, `bbox_xywh`, `ClosedTrackEvent`).
+  - P2 (`data_centric/taxonomy.py` & `schemas.py`): `0: motorbike, 1: car, 2: bus, 3: truck, 4: bicycle, 5: person` và dùng Pydantic `_StrictModel` (`xyxy` tuple, `age_frames`, `time_since_update`).
+- **Thiết kế phòng ngừa:** `cv-edge-sdk` **tuyệt đối không hard-code bảng ánh xạ `0..5`** (điều này cũng bắt buộc để P3 Open-Vocab và P4 BEV 3D dùng lại được). Lõi tracker, runner và gallery chỉ thao tác trên integer `class_id` / generic `class_label: str`, còn bảng mapping nằm tại app tiêu thụ.
+
+### `[P1 vs P2 AUDIT]` — Bẫy Vòng đời `TrtTensorRunner` (GC Use-After-Free, Lazy Import & `param_cap`)
+- **Phát hiện thực tế:** P1 (`common/trt_runtime.py`) giữ `_TRT_LOGGER` làm singleton toàn process (bảo vệ bằng `threading.Lock`) để tránh lỗi TensorRT GC Use-After-Free khi nhiều runner hủy theo thứ tự bất định, đồng thời lazy-import `tensorrt` và `torch`. Ngược lại, P2 (`runtime/trt_backend.py`) tạo local `trt.Logger` trong `__init__`, import `torch`/`tensorrt` ở top-level, và hard-code `hard_cap=3_000_000` + `_CANONICAL_COCO_INDICES=(3, 2, 5, 7, 1, 0)`.
+- **Thiết kế phòng ngừa:** Gộp ưu điểm của cả hai: singleton `_TRT_LOGGER` + lazy import + `sha256_file` của P1 kết hợp pinned H2D + zero-sync GPU `batched_nms` của P2, nhưng chuyển `param_cap: int | None = None` và `class_indices: Sequence[int] | None = None` thành tham số cấu hình.
+
+### `[P1 + P2 BUILD]` — Dual-Package Python + Rust PyO3, `extension-module` Feature & `uv run --with maturin`
+- **Phát hiện thực tế:**
+  1. Một `pyproject.toml` dùng `hatchling` không thể tự kích hoạt `maturin` theo optional extra; đồng thời môi trường CI CPU-only hoặc máy không cài Rust phải `uv sync` được sạch sẽ mà không bắt buộc biên dịch Rust.
+  2. Nếu `Cargo.toml` bật mặc định `pyo3/extension-module` với `crate-type = ["cdylib"]`, lệnh `cargo test` trên Linux sẽ lỗi link (`undefined reference to PyExc_*`) vì không link `libpython`.
+  3. Kinh nghiệm thực tế từ P2 (`M9`): lệnh `uv run --with maturin maturin develop` biên dịch extension Rust vào môi trường ephemeral trong `/tmp` chứ **không** cài vào `.venv`.
+  4. Ngoài ra trên Linux host, `cargo`/`rustc` nằm ở `$HOME/.cargo/bin` có thể không nằm sẵn trong `PATH` của subshell non-login.
+- **Thiết kế phòng ngừa:** Tách **2 package trong cùng 1 repo**: root `cv-edge-sdk` thuần Python (`hatchling`) + sub-crate `crates/cv-edge-sdk-rs` (`maturin`, `crate-type = ["cdylib", "rlib"]`, đưa `extension-module = ["pyo3/extension-module"]` vào `[features]` chỉ kích hoạt trong `[tool.maturin]`, và commit `Cargo.lock`). Pure-Python luôn có đủ fallback; khi build Rust luôn dùng `uvx maturin build --release -m crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/sdk_wheels && uv pip install --reinstall ...`.
+
+### `[P1 + P2 HARDWARE/TEST]` — Ràng buộc Kỹ thuật đã Xác nhận từ P1 & P2
+- **TensorRT `sm_120` (RTX 5060 Blackwell):** Không bật đồng thời `BuilderFlag.INT8` + `BuilderFlag.FP16` khi build pure-INT8 trên TRT `10.16` (gây `MyelinCheckException`); giữ `PrecisionGate` (`CV_MODEL_004`) tự fallback `FP16`.
+- **Rust Input Validation & License:** Kế thừa kiểm tra chặn `np.bool_`, `NaN`, `Inf` từ `edge-mtmc-tracker/crates/sct-rs/src/lib.rs`; cấm tuyệt đối `openssl-sys` trong `Cargo.lock` (theo `CONVENTIONS.md`).
+- **ONNX Fixtures & OpenVINO `PrePostProcessor`:** Luôn ghim `ir_version=10` khi tạo graph `onnx.helper` trong test để khớp ORT `< 1.27`; chuẩn hóa epsilon parity FP32 khi so OpenVINO `PrePostProcessor` với `cv2.dnn.blobFromImage`.
+- **Adaptive Stride `predict_only(is_stride_skip=True)`:** Không tăng `time_since_update` khi skip theo stride để tránh rớt track mới trước khi đạt `min_consecutive_frames`.
+
+---
+
+## 2. Post-Execution Incidents (Từ `M1` trở đi)
+
+*(Chưa có sự cố thực thi — sẽ ghi theo mẫu `YYYY-MM-DD [SUCCESS|WARNING|FAILURE]` khi bắt đầu triển khai `M1`.)*
