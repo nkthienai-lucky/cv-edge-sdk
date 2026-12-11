@@ -1,0 +1,119 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cv-edge-sdk"
+version = "0.1.0"
+description = "Shared thin Edge CV SDK (observability, inference, ingest, tracking, reid, export, runtime)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0.0",
+    "onnx>=1.17.0",
+    "opencv-python-headless>=4.10.0",
+    "openvino>=2024.6.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "scipy>=1.14.0",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "onnxruntime>=1.20.0,<1.27.0",
+]
+gpu = [
+    "onnxruntime-gpu>=1.20.0,<1.27.0",
+    "onnxslim>=0.1.50",
+    "nvidia-ml-py>=12.560.0",
+    "tensorrt-cu12>=10.8.0,<11",
+    "torch>=2.7.0",
+    "torchvision>=0.22.0",
+]
+qdrant = [
+    "qdrant-client>=1.12.0",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.120.0",
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "types-PyYAML>=6.0.12",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cv_edge_sdk"]
+
+[tool.uv]
+package = true
+conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128" }]
+torchvision = [{ index = "pytorch-cu128" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: requires CUDA GPU and TensorRT",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"ultralytics".msg = "AGPL-3.0 boundary: ultralytics is strictly forbidden in cv-edge-sdk."
+"cv2.imshow".msg = "Headless Edge SDK: cv2.imshow is banned."
+"torch".msg = "GPU/Torch isolation: only permitted inside inference/trt.py and export/trt_builder.py."
+"torchvision".msg = "GPU/Torch isolation: only permitted inside inference/trt.py and export/trt_builder.py."
+"tensorrt".msg = "GPU/Torch isolation: only permitted inside inference/trt.py and export/trt_builder.py."
+"qdrant_client".msg = "Optional backend isolation: qdrant_client is only permitted inside reid/qdrant_gallery.py."
+
+[tool.ruff.lint.per-file-ignores]
+"src/cv_edge_sdk/inference/trt.py" = ["TID251"]
+"src/cv_edge_sdk/export/trt_builder.py" = ["TID251"]
+"src/cv_edge_sdk/reid/qdrant_gallery.py" = ["TID251"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+
+[[tool.mypy.overrides]]
+module = [
+    "cv2",
+    "cv2.*",
+    "onnx",
+    "onnx.*",
+    "onnxruntime",
+    "onnxruntime.*",
+    "openvino",
+    "openvino.*",
+    "pynvml",
+    "qdrant_client",
+    "qdrant_client.*",
+    "scipy.*",
+    "tensorrt",
+    "tensorrt.*",
+    "torch",
+    "torch.*",
+    "torchvision",
+    "torchvision.*",
+    "cv_edge_sdk_rs",
+    "cv_edge_sdk_rs.*",
+]
+ignore_missing_imports = true

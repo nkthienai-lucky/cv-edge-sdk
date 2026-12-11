@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --python 3.12 --extra cpu --extra qdrant
+      - run: ./ops/verify.sh
+
+  rust-pyo3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --python 3.12 --extra cpu --extra qdrant
+      - run: |
+          uvx maturin build --release -m crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/sdk_wheels
+          uv pip install --reinstall /tmp/sdk_wheels/*.whl
+          .venv/bin/python -c "import cv_edge_sdk_rs; print(dir(cv_edge_sdk_rs))"
+      - run: ./ops/verify.sh
