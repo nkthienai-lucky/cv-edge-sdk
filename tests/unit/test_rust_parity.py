@@ -171,3 +171,67 @@ def test_rust_backends_strict_input_guards() -> None:
     with pytest.raises(AppError) as bool_gal_exc:
         rs_gal.upsert("u1", "g1", "c1", "car", 0, 10, np.array([True, False, False, False]))
     assert bool_gal_exc.value.code_str == "CV_MTMC_001"
+
+    with pytest.raises(AppError) as dim2_gal_exc:
+        rs_gal.upsert("u1", "g1", "c1", "car", 0, 10, np.ones((1, 4), dtype=np.float32))
+    assert dim2_gal_exc.value.code_str == "CV_MTMC_001"
+
+    with pytest.raises(AppError) as type_gal_exc:
+        rs_gal.upsert("u1", "g1", "c1", "car", 0, 10, "abcd")  # type: ignore[arg-type]
+    assert type_gal_exc.value.code_str == "CV_MTMC_001"
+
+    with pytest.raises(AppError) as warp_exc:
+        rs_trk.predict_only(0, 0, affine_warp=np.eye(3, dtype=np.float64))
+    assert warp_exc.value.code_str == "CV_TRACK_001"
+
+
+def test_parity_class_voting_tie_allocate_on_confirm_and_exact_key_overwrite() -> None:
+    # 1. Class voting tie-break & allocate_id_on_confirm=True tentative drop
+    cfg = UnifiedTrackerConfig.p1_cmc_preset(
+        allocate_id_on_confirm=True,
+        enable_class_voting=True,
+        cross_class_matching=True,
+        cross_class_min_biou=0.2,
+        min_consecutive_frames=2,
+        instant_confirm_conf=0.95,
+        fast_confirm_conf=0.95,
+        tentative_max_miss=0,
+    )
+    py_trk = PythonUnifiedTracker(cfg)
+    rs_trk = UnifiedTracker(cfg, backend="rust")
+
+    # Frame 0: spawn tentative box that will disappear on frame 1 (must NOT burn track_id=1)
+    # and a second box confirming on frame 1 with tied vote sums (0.6 on class 5, 0.6 on class 2).
+    seq = [
+        (
+            0,
+            0,
+            [
+                RawDetection((10.0, 10.0, 40.0, 40.0), 0.60, 1),
+                RawDetection((200.0, 200.0, 260.0, 260.0), 0.60, 5),
+            ],
+        ),
+        (1, 40, [RawDetection((202.0, 200.0, 262.0, 260.0), 0.60, 2)]),
+    ]
+    for f, ts, dets in seq:
+        py_out = py_trk.update(dets, f, ts)
+        rs_out = rs_trk.update(dets, f, ts)
+        assert [(o.track_id, o.class_id) for o in py_out] == [
+            (o.track_id, o.class_id) for o in rs_out
+        ]
+    # Track confirmed on frame 1 gets track_id=1 (not 2) and tie-breaks 0.6 vs 0.6 to class_id=2
+    assert rs_out[0].track_id == 1
+    assert rs_out[0].class_id == 2
+
+    # 2. VectorGallery exact_key overwrite + LRU eviction index cleanup
+    py_g = PythonVectorGallery(dim=4, max_entries=2)
+    rs_g = VectorGallery(dim=4, max_entries=2, backend="rust")
+    for g in (py_g, rs_g):
+        g.upsert("u1", "g1", "c1", "car", 0, 10, [1.0, 0.0, 0.0, 0.0], exact_key="OLD-KEY")
+        g.upsert("u1", "g1", "c1", "car", 0, 20, [1.0, 0.0, 0.0, 0.0], exact_key="NEW-KEY")
+        assert g.lookup_exact_key("OLD-KEY") == []
+        assert len(g.lookup_exact_key("NEW-KEY")) == 1
+        g.upsert("u2", "g2", "c1", "car", 20, 30, [0.0, 1.0, 0.0, 0.0], exact_key="K2")
+        g.upsert("u3", "g3", "c1", "car", 30, 40, [0.0, 0.0, 1.0, 0.0], exact_key="K3")
+        assert g.lookup_exact_key("NEW-KEY") == []
+        assert len(g.lookup_exact_key("K3")) == 1

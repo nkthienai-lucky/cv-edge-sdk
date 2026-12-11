@@ -206,7 +206,7 @@ class QdrantVectorGallery:
                 query=q_norm.tolist(),
                 query_filter=q_filter,
                 limit=int(top_k),
-                score_threshold=float(min_sim) if min_sim > 0.0 else None,
+                score_threshold=float(min_sim) if min_sim > -1.0 else None,
             )
             hits: list[GalleryHit] = []
             for pt in response.points:

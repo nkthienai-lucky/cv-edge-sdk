@@ -415,7 +415,11 @@ class VectorGallery:
         if isinstance(vec, np.ndarray):
             if vec.dtype == np.bool_:
                 raise ValueError("CV_MTMC_001: embedding must not be boolean")
-            return [float(x) for x in vec.reshape(-1).tolist()]
+            if vec.ndim != 1:
+                raise ValueError(f"CV_MTMC_001: embedding must be 1-D, got shape {vec.shape}")
+            return [float(x) for x in vec.tolist()]
+        if isinstance(vec, (str, bytes)):
+            raise ValueError("CV_MTMC_001: embedding must be a numeric 1-D sequence")
         out: list[float] = []
         for x in vec:
             if isinstance(x, bool):
@@ -467,7 +471,7 @@ class VectorGallery:
                 (float(part_vis[0]), float(part_vis[1])),
                 exact_key,
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise AppError("CV_MTMC_001", str(exc), registry=self._registry) from exc
 
     def lookup_exact_key(
@@ -546,7 +550,7 @@ class VectorGallery:
                 float(min_sim),
                 (float(part_vis_q[0]), float(part_vis_q[1])),
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise AppError("CV_MTMC_001", str(exc), registry=self._registry) from exc
         return [
             GalleryHit(

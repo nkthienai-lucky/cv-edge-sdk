@@ -182,12 +182,12 @@ class FFmpegNvdecSource:
                 self._active_kind = "ffmpeg_nvdec"
                 return
             rc = proc.poll()
+            self._cleanup_proc()
             tail = "; ".join(self._stderr_lines)
             nvdec_err = f"FFmpeg NVDEC produced no frames (exit={rc}): {tail}"
         except OSError as exc:
+            self._cleanup_proc()
             nvdec_err = f"Failed to launch FFmpeg NVDEC ({self._ffmpeg_bin}): {exc}"
-
-        self._cleanup_proc()
         if not self._allow_cpu_fallback:
             raise AppError(
                 "CV_INGEST_002",

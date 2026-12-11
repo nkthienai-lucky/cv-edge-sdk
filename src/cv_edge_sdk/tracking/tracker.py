@@ -768,19 +768,25 @@ class UnifiedTracker:
         affine_warp: np.ndarray | None = None,
     ) -> list[TrackOutput]:
         if self._backend_name == "python":
-            return list(
-                self._impl.predict_only(
-                    frame_idx,
-                    ts_ms,
-                    frame_wh=frame_wh,
-                    is_stride_skip=is_stride_skip,
-                    affine_warp=affine_warp,
+            try:
+                return list(
+                    self._impl.predict_only(
+                        frame_idx,
+                        ts_ms,
+                        frame_wh=frame_wh,
+                        is_stride_skip=is_stride_skip,
+                        affine_warp=affine_warp,
+                    )
                 )
-            )
+            except ValueError as exc:
+                raise AppError("CV_TRACK_001", str(exc), registry=self._registry) from exc
         warp_list = (
             np.asarray(affine_warp, dtype=np.float64).tolist() if affine_warp is not None else None
         )
-        rows = self._impl.predict_only(frame_idx, ts_ms, frame_wh, is_stride_skip, warp_list)
+        try:
+            rows = self._impl.predict_only(frame_idx, ts_ms, frame_wh, is_stride_skip, warp_list)
+        except ValueError as exc:
+            raise AppError("CV_TRACK_001", str(exc), registry=self._registry) from exc
         return [
             TrackOutput(
                 track_id=int(r[0]),

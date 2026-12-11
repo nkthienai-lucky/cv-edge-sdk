@@ -67,7 +67,9 @@ def compute_biou_matrix(
     area_a = np.maximum(0.0, ea[:, 2] - ea[:, 0]) * np.maximum(0.0, ea[:, 3] - ea[:, 1])
     area_b = np.maximum(0.0, eb[:, 2] - eb[:, 0]) * np.maximum(0.0, eb[:, 3] - eb[:, 1])
     union = area_a[:, None] + area_b[None, :] - inter
-    return np.where(union > 1e-12, inter / union, 0.0)
+    out = np.zeros_like(inter, dtype=np.float64)
+    np.divide(inter, union, out=out, where=union > 1e-12)
+    return out
 
 
 def compute_iou_matrix(
@@ -98,7 +100,9 @@ def compute_iomin_matrix(
     area_a = np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1])
     area_b = np.maximum(0.0, b[:, 2] - b[:, 0]) * np.maximum(0.0, b[:, 3] - b[:, 1])
     denom = np.minimum(area_a[:, None], area_b[None, :])
-    return np.where(denom > 1e-12, inter / denom, 0.0)
+    out = np.zeros_like(inter, dtype=np.float64)
+    np.divide(inter, denom, out=out, where=denom > 1e-12)
+    return out
 
 
 def linear_match(cost_matrix: np.ndarray, max_cost: float = 1.0) -> list[tuple[int, int]]:

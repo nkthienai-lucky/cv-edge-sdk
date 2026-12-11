@@ -301,7 +301,10 @@ class TrtTensorRunner:
         if tensor.dtype != target_dtype:
             tensor = tensor.to(dtype=target_dtype)
 
+        caller_stream = torch.cuda.current_stream(self._device)
         with self._lock, torch.cuda.stream(self._stream):
+            if caller_stream != self._stream:
+                self._stream.wait_stream(caller_stream)
             self._context.set_input_shape(self._input_name, tuple(tensor.shape))
             self._context.set_tensor_address(self._input_name, int(tensor.data_ptr()))
 
@@ -428,7 +431,48 @@ class TrtTensorRunner:
 
         for b_idx, info in enumerate(infos):
             pred = raw[b_idx]
-            if pred.shape[0] < pred.shape[1]:
+            if pred.shape[1] == 6 and pred.shape[0] != 6:
+                e2e_mask = pred[:, 4] >= conf_thres
+                filtered = pred[e2e_mask]
+                if filtered.shape[0] == 0:
+                    out.append(
+                        (
+                            np.zeros((0, 4), dtype=np.float32),
+                            np.zeros((0,), dtype=np.float32),
+                            np.zeros((0,), dtype=np.int64),
+                        )
+                    )
+                    continue
+                boxes = filtered[:, :4]
+                confs_f = filtered[:, 4]
+                cls_f = filtered[:, 5].to(torch.int64)
+                if selected_tensor is not None:
+                    keep_cls = torch.isin(cls_f, selected_tensor)
+                    boxes = boxes[keep_cls]
+                    confs_f = confs_f[keep_cls]
+                    cls_f = cls_f[keep_cls]
+                    if remap_class_ids:
+                        idx_map = {int(c): pos for pos, c in enumerate(selected or [])}
+                        cls_f = torch.tensor(
+                            [idx_map[int(c)] for c in cls_f.tolist()],
+                            dtype=torch.int64,
+                            device=self._device,
+                        )
+                order = torch.argsort(confs_f, descending=True)[:max_det]
+                boxes_np = boxes[order].detach().cpu().numpy().astype(np.float32)
+                confs_np = confs_f[order].detach().cpu().numpy().astype(np.float32)
+                cls_np = cls_f[order].detach().cpu().numpy().astype(np.int64)
+                if boxes_np.shape[0] > 0:
+                    boxes_np[:, [0, 2]] = np.clip(
+                        (boxes_np[:, [0, 2]] - info.pad_x) / info.scale, 0.0, float(info.src_hw[1])
+                    )
+                    boxes_np[:, [1, 3]] = np.clip(
+                        (boxes_np[:, [1, 3]] - info.pad_y) / info.scale, 0.0, float(info.src_hw[0])
+                    )
+                out.append((boxes_np, confs_np, cls_np))
+                continue
+
+            if (pred.shape[1] < 5 and pred.shape[0] >= 5) or (pred.shape[0] < pred.shape[1]):
                 pred = pred.T
 
             xywh = pred[:, :4]
