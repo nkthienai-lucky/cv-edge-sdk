@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -16,6 +16,8 @@ from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 
 _OV_CORES: dict[str, Any] = {}
 _OV_CORES_LOCK = threading.Lock()
+
+OvInferencePrecision = Literal["f32", "bf16", "f16"]
 
 
 def _get_ov_core(ov: Any, cache_dir: Path | str | None) -> Any:
@@ -42,11 +44,23 @@ class OpenVinoTensorRunner:
         cache_dir: Path | str | None = None,
         param_cap: int | None = None,
         max_onnx_mb: float | None = None,
+        inference_precision: OvInferencePrecision | None = None,
         registry: ErrorRegistry | None = None,
     ) -> None:
+        """Compile `model_path` for the OpenVINO CPU plugin.
+
+        `inference_precision` maps to OpenVINO's `INFERENCE_PRECISION_HINT`. When None, the
+        plugin default applies: bf16 on x86 CPUs with AVX512-BF16/AMX, f16 on ARM, f32
+        elsewhere; pass "f32" where bit-level parity with an fp32 reference is required.
+        """
         self._path = Path(model_path)
         self._registry = registry
         self._cache_dir = cache_dir
+        self._compile_config: dict[str, str] = (
+            {"INFERENCE_PRECISION_HINT": inference_precision}
+            if inference_precision is not None
+            else {}
+        )
         if not self._path.is_file():
             raise AppError(
                 "CV_MODEL_001",
@@ -75,7 +89,7 @@ class OpenVinoTensorRunner:
             self._ov = ov
             self._core = _get_ov_core(ov, cache_dir)
             self._model = self._core.read_model(str(self._path))
-            self._compiled = self._core.compile_model(self._model, "CPU")
+            self._compiled = self._core.compile_model(self._model, "CPU", self._compile_config)
             self._infer_request = self._compiled.create_infer_request()
         except AppError:
             raise
@@ -120,6 +134,11 @@ class OpenVinoTensorRunner:
     @property
     def backend_name(self) -> str:
         return "openvino_cpu"
+
+    @property
+    def inference_precision(self) -> str:
+        """Effective CPU inference precision of the compiled model (e.g. "f32", "bf16")."""
+        return str(self._compiled.get_property("INFERENCE_PRECISION_HINT").get_type_name())
 
     @property
     def input_name(self) -> str:
@@ -186,7 +205,7 @@ class OpenVinoTensorRunner:
         inp.model().set_layout(ov.Layout("NCHW"))
 
         ppp_model = ppp.build()
-        compiled_ppp = self._core.compile_model(ppp_model, "CPU")
+        compiled_ppp = self._core.compile_model(ppp_model, "CPU", self._compile_config)
         req = compiled_ppp.create_infer_request()
         self._ppp_requests[imgsz_hw] = req
         return req
