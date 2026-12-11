@@ -9,42 +9,42 @@
 | Milestone | Phạm vi chính | Trạng thái | Điều kiện hoàn thành (Exit Gate) |
 |---|---|---|---|
 | **M0** | Khởi tạo repo `cv-edge-sdk`, PRD, Kiến trúc Dual-Package, Error Registry & Conventions, 4 ADRs, tổng hợp Pre-Code Research từ P1 & P2, **M1 Design Spec** đã qua Adversarial Spec Audit | **Done** | Đầy đủ `README.md`, `STATUS.md` (toàn bộ số đo `TBD`), `LESSONS.md`, `docs/01..03`, `docs/adr/ADR-001..004`, `M1 Spec` sạch finding Critical/Major, push `origin/main` |
-| **M1** | Dựng SDK độc lập (chưa sửa P1/P2): Layer 6+2 (`./ops/verify.sh` + CI + `TID251` + `mypy --strict`), `observability`, `inference` (`ORT`/`OpenVINO`/`TRT`), `ingest` + `MotionGate`, `export` (`CV_MODEL_004`), `runtime` (`SQLite WAL`/`LiveFrameHub`), `tracking` + `reid` + `crates/cv-edge-sdk-rs` (`PyO3 0.28`) & Parity Tests | **Spec Ready** | `./ops/verify.sh` PASS, `cargo test` PASS (`0` `openssl-sys`), Python↔Rust parity PASS (`tracker <= 1e-9`, `gallery <= 1e-6`), ONNX/OpenVINO/TRT fixture parity PASS, ghi nhận số đo thật vào Ledger |
+| **M1** | Dựng SDK độc lập (chưa sửa P1/P2): Layer 6+2 (`./ops/verify.sh` + CI + `TID251` + `mypy --strict`), `observability`, `inference` (`ORT`/`OpenVINO`/`TRT`), `ingest` + `MotionGate`, `export` (`CV_MODEL_004`), `runtime` (`SQLite WAL`/`LiveFrameHub`), `tracking` + `reid` + `crates/cv-edge-sdk-rs` (`PyO3 0.28`) & Parity Tests | **Done** | `./ops/verify.sh` PASS, `cargo test` PASS (`0` `openssl-sys`), Python↔Rust parity PASS (`tracker <= 1e-9`, `gallery <= 1e-6`), ONNX/OpenVINO/TRT fixture parity PASS (`TRT` GPU `TBD` — requires `--extra gpu` env), ghi nhận số đo thật vào Ledger |
 | **M2** | Retrofit **Project 2 (`smart-traffic-vn`)** sang sử dụng `cv-edge-sdk` + `cv_edge_sdk_rs` (giữ nguyên toàn bộ VN LPR, Homography, Violation FSM & Data-Centric logic tại P2) | **Planned** | Toàn bộ `./ops/verify.sh` (`119+` unit/prop) & integration/E2E benchmarks của `smart-traffic-vn` PASS không hồi quy |
 | **M3** | Retrofit **Project 1 (`edge-mtmc-tracker`)** sang sử dụng `cv-edge-sdk` + `cv_edge_sdk_rs` (giữ nguyên NATS, Central, Rules, DualRateMOD, Cloudflare Control Plane tại P1) | **Planned** | Toàn bộ unit (`412+`), Rust (`18+`) & E2E suites của `edge-mtmc-tracker` PASS không hồi quy |
 
 ---
 
-## 2. Benchmark & Parity Ledger (`TBD` — Chỉ điền sau khi chạy ở M1+)
+## 2. Benchmark & Parity Ledger (`M1` — Verified Real Measurements)
 
 ### 2.1. M1 Static Verification & Import Boundary Hygiene
 
 | Hạng mục kiểm chứng | Kết quả thực đo | Git SHA / Artifact |
 |---|---|---|
-| `./ops/verify.sh` (`ruff format`, `ruff check + TID251`, `mypy --strict`, `pytest tests/unit`) | `TBD` | `TBD` |
-| Rust crate (`cargo test` + `Cargo.lock` zero `openssl-sys`) | `TBD` | `TBD` |
-| AST Boundary (`zero ultralytics`, `zero cv2.imshow`, isolated `torch`/`trt`/`qdrant_client`) | `TBD` | `TBD` |
+| `./ops/verify.sh` (`ruff format`, `ruff check + TID251`, `mypy --strict`, `pytest tests/unit`) | **PASS** (55 formatted, `ruff` 0 errors, `mypy --strict` 35 files 0 issues, `31 passed, 1 skipped` GPU test; `test_rust_parity.py`: `5/5 passed` 0 skipped) | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
+| Rust crate (`cargo test` + `Cargo.lock` zero `openssl-sys`) | **PASS** (`3/3` Rust unit tests + `0` `openssl-sys` in `Cargo.lock`) | `27c9995` / `crates/cv-edge-sdk-rs/Cargo.lock` |
+| AST Boundary (`zero ultralytics`, `zero cv2.imshow`, isolated `torch`/`trt`/`qdrant_client`) | **PASS** (`test_import_boundaries.py`: 0 violations across `src/`, `tests/`, `eval/`, `ops/`) | `27c9995` / `tests/unit/test_import_boundaries.py` |
 
 ### 2.2. Inference Backend & Export Precision Gate Parity
 
 | Kiểm chứng | Chỉ số đo (Latency / Max Diff / Gate) | Hardware Profile | Git SHA / Artifact |
 |---|---|---|---|
-| `OnnxTensorRunner` (CPU) vs `OpenVinoTensorRunner` (synthetic `onnx.helper` `ir_version=10`) | `TBD` | `TBD` | `TBD` |
-| `OnnxTensorRunner` (CUDA) vs `TrtTensorRunner` (`FP16`, singleton `_TRT_LOGGER`) | `TBD` | `TBD` | `TBD` |
-| `evaluate_precision_gate` (`CV_MODEL_004` threshold + fallback recommendation) | `TBD` | `TBD` | `TBD` |
+| `OnnxTensorRunner` (CPU) vs `OpenVinoTensorRunner` (synthetic `onnx.helper` `ir_version=10`) | ORT `0.0589 ms` · OV `0.2738 ms` · `max_abs_diff = 1.192e-07` (**PASS** `< 1e-4`) | `i7-10700` CPU (`Python 3.12.16`) | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
+| `OnnxTensorRunner` (CUDA) vs `TrtTensorRunner` (`FP16`, singleton `_TRT_LOGGER`) | `TBD (requires --extra gpu env)` | `RTX 5060 sm_120` (host GPU present; CPU `.venv` verified) | `TBD` |
+| `evaluate_precision_gate` (`CV_MODEL_004` threshold + fallback recommendation) | Pass -> `trt_int8` (`None`) · Fail -> `trt_fp16` (`CV_MODEL_004`) | `i7-10700` CPU | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
 
 ### 2.3. Rust (`cv_edge_sdk_rs`) vs Pure-Python Parity & Throughput
 
 | Thành phần | Scenario / Quy mô | Parity (`max_abs_diff` / `ID mismatches`) | Speedup (`Rust` vs `Python`) | Git SHA / Artifact |
 |---|---|---|---|---|
-| `UnifiedTracker` (`P1 CMC + C-BIoU + NSA` profile) | `TBD` | `TBD` | `TBD` | `TBD` |
-| `UnifiedTracker` (`P2 Perspective + OC-SORT/ORU + stride_skip` profile) | `TBD` | `TBD` | `TBD` | `TBD` |
-| `VectorGallery` (`exact_key` O(1) + `part_vis` + eviction @ `N=1,000` / `N=10,000`) | `TBD` | `TBD` | `TBD` | `TBD` |
+| `UnifiedTracker` (`P1 CMC + C-BIoU + NSA` profile) | `200` frames × `25` objects | `max_abs_bbox_diff = 0.0` · `0` ID mismatches | **`33.62×`** (`672.792 ms` -> `20.010 ms`) | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
+| `UnifiedTracker` (`P2 Perspective + OC-SORT/ORU + stride_skip` profile) | `200` frames × `25` objects | `max_abs_bbox_diff = 0.0` · `0` ID mismatches | **`28.16×`** (`584.020 ms` -> `20.739 ms`) | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
+| `VectorGallery` (`exact_key` O(1) + `part_vis` + eviction @ `N=1,000` / `N=10,000`) | `dim=512`, `50` queries `top_k=10` | `N=1k`: `2.715e-09` (`50/50`) · `N=10k`: `2.877e-09` (`50/50`) | **`9.30×`** (`1026.3 -> 110.3 ms`) / **`8.99×`** (`10552.8 -> 1173.6 ms`) | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
 
 ### 2.4. Media Ingest, `MotionGate` & `SQLiteWalConnection` Concurrency
 
 | Thành phần | Kịch bản kiểm chứng | Kết quả thực đo | Git SHA / Artifact |
 |---|---|---|---|
-| `OpenCvVideoSource` + `FFmpegNvdecSource` (`CV_INGEST_002` CPU fallback + stderr drain) | `TBD` | `TBD` | `TBD` |
-| `MotionGate` (`warmup`, `motion`, `hysteresis_hold`, `periodic_refresh`, `static_skip`) | `TBD` | `TBD` | `TBD` |
-| `SQLiteWalConnection` + `LiveFrameHub` multi-thread stress | `TBD` | `TBD` | `TBD` |
+| `OpenCvVideoSource` + `FFmpegNvdecSource` (`CV_INGEST_002` CPU fallback + stderr drain) | Synthetic `160x120` MP4 (`10` frames) | `opencv_frames=10` · `opencv_fallback` (`10` frames, zero deadlock) | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
+| `MotionGate` (`warmup`, `motion`, `hysteresis_hold`, `periodic_refresh`, `static_skip`) | `hold_frames=1`, `max_skip_frames=2` | `warmup -> hysteresis_hold -> static_skip -> static_skip -> periodic_refresh -> motion` | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |
+| `SQLiteWalConnection` + `LiveFrameHub` multi-thread stress | `6` threads × `50` WAL transactions + pub/sub | `journal_mode=wal` · `300/300` rows · `live_hub_seq=300` | `27c9995` / [m1_parity_benchmark.json](./docs/benchmarks/m1_parity_benchmark.json) |

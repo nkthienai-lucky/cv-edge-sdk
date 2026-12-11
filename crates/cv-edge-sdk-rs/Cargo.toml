@@ -1,0 +1,15 @@
+[package]
+name = "cv-edge-sdk-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "cv_edge_sdk_rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.28" }

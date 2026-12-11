@@ -45,4 +45,5 @@
 
 ## 2. Post-Execution Incidents (Từ `M1` trở đi)
 
-*(Chưa có sự cố thực thi — sẽ ghi theo mẫu `YYYY-MM-DD [SUCCESS|WARNING|FAILURE]` khi bắt đầu triển khai `M1`.)*
+- **2026-12-11 [WARNING] `np.divide(..., out=np.zeros_like(...))` trả kiểu `Any` dưới `mypy --strict` & `RuntimeWarning` chia 0 ở `np.where`:** Khi thay `np.where(union > 1e-12, inter / union, 0.0)` để triệt `RuntimeWarning: invalid value encountered in divide` trong `src/cv_edge_sdk/tracking/cbiou.py`, biểu thức `return np.divide(...)` vi phạm `no-any-return` của `mypy --strict`. **Phòng ngừa:** Khởi tạo tường minh `out = np.zeros_like(inter, dtype=np.float64)`, gọi `np.divide(..., out=out, where=...)` rồi `return out`.
+- **2026-12-11 [SUCCESS] Hoàn tất `M1` (`cv-edge-sdk` + `cv_edge_sdk_rs`):** `./ops/verify.sh` PASS toàn bộ (`55` file formatted, `ruff` + `TID251` sạch, `mypy --strict` 35 files 0 issues, `31 passed, 1 skipped` GPU test, `cargo test` `3/3` + zero `openssl-sys`), parity Rust↔Python `0.0` bbox diff (`33.62×` P1 / `28.16×` P2) và `<= 2.88e-09` gallery diff (`9.30×`/`8.99×`). Kiểm thử `TRT` GPU thực tế trên `RTX 5060` để mở ở `--extra gpu` (không kéo `torch`/`tensorrt` vào `.venv` CPU).

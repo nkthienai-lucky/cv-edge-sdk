@@ -1,0 +1,77 @@
+{
+  "git_sha": "27c9995",
+  "hardware": {
+    "cpu": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz",
+    "gpu": "NVIDIA GeForce RTX 5060, 12.0",
+    "python": "3.12.16"
+  },
+  "inference_cpu": {
+    "ort_cpu_ms": 0.0589,
+    "openvino_cpu_ms": 0.2738,
+    "max_abs_diff": 1.1920928955078125e-07,
+    "passed": true
+  },
+  "inference_gpu": {
+    "available": false,
+    "reason": "[CV_MODEL_002] CUDAExecutionProvider unavailable; active providers=['CPUExecutionProvider']"
+  },
+  "precision_gate": {
+    "pass_case_recommended": "trt_int8",
+    "fail_case_recommended": "trt_fp16",
+    "fail_case_error_code": "CV_MODEL_004"
+  },
+  "tracker_p1_cmc": {
+    "frames": 200,
+    "objects_per_frame": 25,
+    "python_ms": 672.792,
+    "rust_ms": 20.01,
+    "speedup": 33.62,
+    "max_abs_bbox_diff": 0.0,
+    "id_mismatches": 0
+  },
+  "tracker_p2_perspective": {
+    "frames": 200,
+    "objects_per_frame": 25,
+    "python_ms": 584.02,
+    "rust_ms": 20.739,
+    "speedup": 28.16,
+    "max_abs_bbox_diff": 0.0,
+    "id_mismatches": 0
+  },
+  "vector_gallery_1k": {
+    "entries": 1000,
+    "queries": 50,
+    "dim": 512,
+    "python_ms": 1026.334,
+    "rust_ms": 110.308,
+    "speedup": 9.3,
+    "max_abs_diff": 2.715172670031407e-09,
+    "top_k_order_matches": "50/50"
+  },
+  "vector_gallery_10k": {
+    "entries": 10000,
+    "queries": 50,
+    "dim": 512,
+    "python_ms": 10552.818,
+    "rust_ms": 1173.602,
+    "speedup": 8.99,
+    "max_abs_diff": 2.8770146265344465e-09,
+    "top_k_order_matches": "50/50"
+  },
+  "ingest_and_runtime": {
+    "opencv_frames": 10,
+    "ffmpeg_nvdec_fallback_kind": "opencv_fallback",
+    "ffmpeg_nvdec_fallback_frames": 10,
+    "motion_gate_sequence": [
+      "warmup",
+      "hysteresis_hold",
+      "static_skip",
+      "static_skip",
+      "periodic_refresh",
+      "motion"
+    ],
+    "sqlite_journal_mode": "wal",
+    "sqlite_rows_written": 300,
+    "live_hub_seq": 300
+  }
+}
