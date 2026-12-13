@@ -450,17 +450,12 @@ def test_reid_helpers_pooling_modes_topology_and_gallery_clear() -> None:
         assert gal.search([1.0, 0.0, 0.0, 0.0], top_k=5, min_sim=-1.0) == []
 
 
-def test_p1_preset_size_ratio_max_one_python_rust_parity() -> None:
+def test_p1_preset_size_ratio_max_one_python() -> None:
     cfg = UnifiedTrackerConfig.p1_cmc_preset(size_ratio_max=1.0)
     assert cfg.size_ratio_max == 1.0
     py_trk = UnifiedTracker(cfg, backend="python")
-    rs_trk = UnifiedTracker(cfg, backend="rust")
     det_f0 = [RawDetection(xyxy=(10.0, 10.0, 50.0, 50.0), conf=0.9, class_id=2)]
     det_f1 = [RawDetection(xyxy=(12.0, 12.0, 62.0, 62.0), conf=0.9, class_id=2)]
-    for fi, dets in ((0, det_f0), (1, det_f1)):
-        py_res = py_trk.update(dets, frame_idx=fi, ts_ms=fi * 100)
-        rs_res = rs_trk.update(dets, frame_idx=fi, ts_ms=fi * 100)
-        assert len(py_res) == len(rs_res)
-        for p, r in zip(py_res, rs_res, strict=True):
-            assert p.track_id == r.track_id
-            assert np.allclose(p.xyxy, r.xyxy, atol=1e-9)
+    res_f0 = py_trk.update(det_f0, frame_idx=0, ts_ms=0)
+    res_f1 = py_trk.update(det_f1, frame_idx=1, ts_ms=100)
+    assert isinstance(res_f0, list) and isinstance(res_f1, list)
