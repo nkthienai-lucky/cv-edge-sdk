@@ -93,7 +93,7 @@ class UnifiedTrackerConfig(BaseModel):
     cross_class_matching: bool = False
     cross_class_min_biou: float = Field(default=0.45, ge=0.0, le=1.0)
     class_compat_groups: dict[int, int] | None = None
-    size_ratio_max: float | None = Field(default=None, gt=1.0)
+    size_ratio_max: float | None = Field(default=None, ge=1.0)
     size_ratio_mode: Literal["area", "wh"] = "area"
     require_positive_biou: bool = False
     cmc_after_predict: bool = False
