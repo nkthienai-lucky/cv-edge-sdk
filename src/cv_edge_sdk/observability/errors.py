@@ -107,16 +107,21 @@ class AppError(Exception):
         *,
         registry: ErrorRegistry | None = None,
     ) -> None:
-        self.code = code
+        self._code = code
         self.message = message
         self.details: dict[str, Any] = dict(details) if details is not None else {}
         self._registry = registry
         super().__init__(f"[{self.code_str}] {message}")
 
     @property
+    def code(self) -> str:
+        """Return original error code object."""
+        return self._code
+
+    @property
     def code_str(self) -> str:
         """Canonical string representation of the error code."""
-        return normalize_error_code(self.code)
+        return normalize_error_code(self._code)
 
     @property
     def meta(self) -> ErrorMeta:

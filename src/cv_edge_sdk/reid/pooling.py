@@ -11,6 +11,19 @@ import numpy as np
 
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 
+PartLayout = Literal["half_split", "tri_part_256_128_128"]
+_VALID_PART_LAYOUTS = frozenset({"half_split", "tri_part_256_128_128"})
+
+
+def validate_part_layout(part_layout: str) -> PartLayout:
+    """Validate part_aware_cosine_sim layout selector."""
+    if part_layout not in _VALID_PART_LAYOUTS:
+        raise ValueError(
+            f"Unsupported part_layout {part_layout!r}; "
+            "expected 'half_split' or 'tri_part_256_128_128'"
+        )
+    return part_layout  # type: ignore[return-value]
+
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
     arr = np.asarray(vec, dtype=np.float32).reshape(-1)
@@ -27,8 +40,10 @@ def part_aware_cosine_sim(
     part_vis_q: tuple[float, float] = (1.0, 1.0),
     part_vis_p: tuple[float, float] = (1.0, 1.0),
     occ_threshold: float = 0.40,
+    part_layout: PartLayout = "half_split",
 ) -> float:
     """Compute part-aware cosine similarity handling upper/lower occlusion identically to Rust."""
+    layout = validate_part_layout(part_layout)
     qv = _l2_normalize(np.asarray(q, dtype=np.float32))
     pv = _l2_normalize(np.asarray(p, dtype=np.float32))
     if qv.shape != pv.shape or qv.size == 0:
@@ -37,6 +52,22 @@ def part_aware_cosine_sim(
     full_dot = float(np.dot(qv.astype(np.float64), pv.astype(np.float64)))
     if min(part_vis_q) >= occ_threshold and min(part_vis_p) >= occ_threshold:
         return max(-1.0, min(1.0, full_dot))
+
+    if layout == "tri_part_256_128_128":
+        if qv.size < 512:
+            return max(-1.0, min(1.0, full_dot))
+        v_up = min(float(part_vis_q[0]), float(part_vis_p[0]))
+        v_lo = min(float(part_vis_q[1]), float(part_vis_p[1]))
+        w_u = 1.0 if v_up >= occ_threshold else 0.15
+        w_l = 1.0 if v_lo >= occ_threshold else 0.15
+        qf = qv.astype(np.float64)
+        pf = pv.astype(np.float64)
+        q_w = np.concatenate([qf[:256], qf[256:384] * w_u, qf[384:512] * w_l])
+        p_w = np.concatenate([pf[:256], pf[256:384] * w_u, pf[384:512] * w_l])
+        denom = float(np.linalg.norm(q_w) * np.linalg.norm(p_w))
+        if denom <= 1e-12:
+            return 0.0
+        return max(-1.0, min(1.0, float(np.dot(q_w, p_w) / denom)))
 
     mid = qv.size // 2
     if mid == 0:

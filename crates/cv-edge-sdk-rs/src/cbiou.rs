@@ -1,11 +1,12 @@
 //! Buffered IoU (C-BIoU), standard IoU, and IoMin geometry helpers.
 
 #[inline]
-pub fn expand_box(b: [f64; 4], beta: f64) -> [f64; 4] {
+pub fn expand_box(b: [f64; 4], beta: f64, half_expand: bool) -> [f64; 4] {
     let w = (b[2] - b[0]).max(0.0);
     let h = (b[3] - b[1]).max(0.0);
-    let dx = beta * w;
-    let dy = beta * h;
+    let factor = if half_expand { 0.5 } else { 1.0 };
+    let dx = factor * beta * w;
+    let dy = factor * beta * h;
     [b[0] - dx, b[1] - dy, b[2] + dx, b[3] + dy]
 }
 
@@ -48,16 +49,17 @@ pub fn compute_biou_matrix(
     boxes_b: &[[f64; 4]],
     beta_a: &[f64],
     beta_b: &[f64],
+    half_expand: bool,
 ) -> Vec<Vec<f64>> {
     let exp_a: Vec<[f64; 4]> = boxes_a
         .iter()
         .zip(beta_a.iter())
-        .map(|(&b, &beta)| expand_box(b, beta))
+        .map(|(&b, &beta)| expand_box(b, beta, half_expand))
         .collect();
     let exp_b: Vec<[f64; 4]> = boxes_b
         .iter()
         .zip(beta_b.iter())
-        .map(|(&b, &beta)| expand_box(b, beta))
+        .map(|(&b, &beta)| expand_box(b, beta, half_expand))
         .collect();
 
     let mut out = vec![vec![0.0_f64; exp_b.len()]; exp_a.len()];

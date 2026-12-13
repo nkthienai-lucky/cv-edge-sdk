@@ -42,15 +42,21 @@ pub struct TrackerConfig {
     pub degenerate_skip: bool,
 
     pub perspective_enabled: bool,
+    pub perspective_norm_foot: bool,
     pub y_horizon: f64,
     pub y_near: f64,
     pub ocm_weight: f64,
     pub lost_vel_damping: f64,
+    pub lost_pos_vel_damping_min_tsu: Option<usize>,
     pub enable_oru: bool,
+    pub oru_obs_anchor_interp: bool,
     pub direction_gate_enabled: bool,
+    pub direction_obs_anchor: bool,
     pub min_direction_speed_px: f64,
     pub cos_thres: f64,
 
+    pub half_expand: bool,
+    pub p2_per_class_deferred: bool,
     pub cross_class_matching: bool,
     pub cross_class_min_biou: f64,
     pub class_compat_groups: Option<HashMap<i64, i64>>,
@@ -61,10 +67,18 @@ pub struct TrackerConfig {
     pub stage4_low_include_lost: bool,
     pub min_biou_low: Option<f64>,
     pub tentative_beta: Option<f64>,
+    pub stage4_tentative_low_biou: Option<f64>,
     pub occlusion_strict_gt: bool,
     pub closed_track_confirmed_stats: bool,
     pub min_lost_buffer_frames: usize,
     pub per_class_order: bool,
+    pub clip_predicted_boxes: bool,
+    pub match_high_uses_activation_floor: bool,
+    pub class_vote_decay: f64,
+    pub dedup_before_spawn: bool,
+    pub dedup_active_only: bool,
+    pub dedup_rank_hits_age_conf: bool,
+    pub spawn_nested_guard: bool,
     pub spawn_overlap_iou_max: f64,
     pub dup_track_iou_thres: f64,
     pub dup_track_nested_iou: f64,
@@ -103,14 +117,20 @@ impl Default for TrackerConfig {
             emit_coasting_on_predict_only: true,
             degenerate_skip: true,
             perspective_enabled: false,
+            perspective_norm_foot: false,
             y_horizon: 0.0,
             y_near: 1080.0,
             ocm_weight: 0.0,
             lost_vel_damping: 0.85,
+            lost_pos_vel_damping_min_tsu: None,
             enable_oru: false,
+            oru_obs_anchor_interp: false,
             direction_gate_enabled: false,
+            direction_obs_anchor: false,
             min_direction_speed_px: 2.0,
             cos_thres: -0.5,
+            half_expand: false,
+            p2_per_class_deferred: false,
             cross_class_matching: false,
             cross_class_min_biou: 0.45,
             class_compat_groups: None,
@@ -121,10 +141,18 @@ impl Default for TrackerConfig {
             stage4_low_include_lost: true,
             min_biou_low: None,
             tentative_beta: None,
+            stage4_tentative_low_biou: None,
             occlusion_strict_gt: false,
             closed_track_confirmed_stats: false,
             min_lost_buffer_frames: 0,
             per_class_order: false,
+            clip_predicted_boxes: false,
+            match_high_uses_activation_floor: false,
+            class_vote_decay: 1.0,
+            dedup_before_spawn: false,
+            dedup_active_only: false,
+            dedup_rank_hits_age_conf: false,
+            spawn_nested_guard: false,
             spawn_overlap_iou_max: 0.65,
             dup_track_iou_thres: 0.70,
             dup_track_nested_iou: 0.45,
@@ -188,6 +216,10 @@ struct Tracklet {
     last_ts_ms: i64,
     last_obs_xyxy: [f64; 4],
     last_obs_frame: i64,
+    last_obs_state: KalmanState,
+    last_obs_xy: [f64; 2],
+    obs_history: Vec<(i64, f64, f64)>,
+    obs_vel_xy: [f64; 2],
     class_votes: BTreeMap<i64, f64>,
     confirmed_frames: usize,
 }
@@ -201,21 +233,51 @@ fn perspective_scale(yc: f64, cfg: &TrackerConfig) -> f64 {
     0.5 + 0.5 * t
 }
 
-fn clip_xyxy(xyxy: [f64; 4], frame_wh: Option<(i64, i64)>) -> [f64; 4] {
+fn perspective_beta_for_box(
+    b: [f64; 4],
+    base_beta: f64,
+    frame_wh: Option<(i64, i64)>,
+    cfg: &TrackerConfig,
+) -> f64 {
+    if !cfg.perspective_enabled {
+        return base_beta;
+    }
+    if cfg.perspective_norm_foot {
+        let Some((_, h)) = frame_wh else {
+            return base_beta;
+        };
+        if h <= 0 || cfg.y_near <= cfg.y_horizon {
+            return base_beta;
+        }
+        let y_norm = (b[3] / (h as f64)).clamp(0.0, 1.0);
+        let raw = (y_norm - cfg.y_horizon) / (cfg.y_near - cfg.y_horizon);
+        let scale = raw.clamp(0.25, 1.25);
+        return base_beta * (0.8 + 0.4 * scale);
+    }
+    base_beta * perspective_scale(0.5 * (b[1] + b[3]), cfg)
+}
+
+fn clip_xyxy(xyxy: [f64; 4], frame_wh: Option<(i64, i64)>, min_size: f64) -> [f64; 4] {
     let Some((w, h)) = frame_wh else {
         return xyxy;
     };
     let fw = w as f64;
     let fh = h as f64;
-    let x1 = xyxy[0].max(0.0).min(fw);
-    let y1 = xyxy[1].max(0.0).min(fh);
+    let mut x1 = xyxy[0].max(0.0).min(fw);
+    let mut y1 = xyxy[1].max(0.0).min(fh);
     let mut x2 = xyxy[2].max(0.0).min(fw);
     let mut y2 = xyxy[3].max(0.0).min(fh);
     if x2 <= x1 {
-        x2 = (x1 + 1e-3).min(fw);
+        x2 = (x1 + min_size).min(fw);
+        if x2 <= x1 {
+            x1 = (fw - min_size).max(0.0);
+        }
     }
     if y2 <= y1 {
-        y2 = (y1 + 1e-3).min(fh);
+        y2 = (y1 + min_size).min(fh);
+        if y2 <= y1 {
+            y1 = (fh - min_size).max(0.0);
+        }
     }
     [x1, y1, x2, y2]
 }
@@ -292,20 +354,36 @@ impl RustUnifiedTracker {
         }
     }
 
-    fn predict_all(&mut self, increment_tsu: bool) {
+    fn predict_all(&mut self, increment_tsu: bool, frame_wh: Option<(i64, i64)>) {
         let min_box = self.config.kalman.min_box_size;
+        let min_tsu_opt = self.config.lost_pos_vel_damping_min_tsu;
+        let lost_vel_damp = self.config.lost_vel_damping;
+        let clip_pred = self.config.clip_predicted_boxes;
         for trk in &mut self.tracks {
+            if let Some(min_tsu) = min_tsu_opt {
+                if trk.time_since_update >= min_tsu {
+                    trk.state.mean[4] *= lost_vel_damp;
+                    trk.state.mean[5] *= lost_vel_damp;
+                }
+            }
             trk.age_frames += 1;
             if increment_tsu {
                 trk.time_since_update += 1;
             }
             let is_lost = trk.time_since_update > 1;
             let mut pred_cfg = self.config.kalman.clone();
-            if is_lost && self.config.lost_vel_damping != pred_cfg.coasting_velocity_damping {
-                pred_cfg.coasting_velocity_damping = self.config.lost_vel_damping;
+            if min_tsu_opt.is_none()
+                && is_lost
+                && lost_vel_damp != pred_cfg.coasting_velocity_damping
+            {
+                pred_cfg.coasting_velocity_damping = lost_vel_damp;
             }
             trk.state = predict_kalman(&trk.state, &pred_cfg, is_lost);
-            trk.xyxy = state_to_xyxy(&trk.state.mean, min_box);
+            let mut box_xyxy = state_to_xyxy(&trk.state.mean, min_box);
+            if clip_pred && frame_wh.is_some() {
+                box_xyxy = clip_xyxy(box_xyxy, frame_wh, min_box);
+            }
+            trk.xyxy = box_xyxy;
         }
     }
 
@@ -313,16 +391,18 @@ impl RustUnifiedTracker {
         &mut self,
         affine_warp: Option<&[[f64; 3]; 2]>,
         increment_tsu: bool,
+        frame_wh: Option<(i64, i64)>,
     ) {
         if self.config.cmc_after_predict {
-            self.predict_all(increment_tsu);
+            self.predict_all(increment_tsu, frame_wh);
             self.warp_all(affine_warp);
         } else {
             self.warp_all(affine_warp);
-            self.predict_all(increment_tsu);
+            self.predict_all(increment_tsu, frame_wh);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn match_stage(
         &self,
         trk_indices: &[usize],
@@ -330,6 +410,9 @@ impl RustUnifiedTracker {
         dets: &[DetectionInput],
         base_beta: f64,
         min_biou: f64,
+        frame_wh: Option<(i64, i64)>,
+        use_perspective: bool,
+        use_direction_gate: bool,
     ) -> Vec<(usize, usize)> {
         if trk_indices.is_empty() || det_indices.is_empty() {
             return Vec::new();
@@ -338,15 +421,15 @@ impl RustUnifiedTracker {
         let trk_boxes: Vec<[f64; 4]> = trk_indices.iter().map(|&i| self.tracks[i].xyxy).collect();
         let det_boxes: Vec<[f64; 4]> = det_indices.iter().map(|&j| dets[j].xyxy).collect();
 
-        let (beta_a, beta_b): (Vec<f64>, Vec<f64>) = if cfg.perspective_enabled {
+        let (beta_a, beta_b): (Vec<f64>, Vec<f64>) = if cfg.perspective_enabled && use_perspective {
             (
                 trk_boxes
                     .iter()
-                    .map(|b| base_beta * perspective_scale(0.5 * (b[1] + b[3]), cfg))
+                    .map(|&b| perspective_beta_for_box(b, base_beta, frame_wh, cfg))
                     .collect(),
                 det_boxes
                     .iter()
-                    .map(|b| base_beta * perspective_scale(0.5 * (b[1] + b[3]), cfg))
+                    .map(|&b| perspective_beta_for_box(b, base_beta, frame_wh, cfg))
                     .collect(),
             )
         } else {
@@ -356,7 +439,7 @@ impl RustUnifiedTracker {
             )
         };
 
-        let biou = compute_biou_matrix(&trk_boxes, &det_boxes, &beta_a, &beta_b);
+        let biou = compute_biou_matrix(&trk_boxes, &det_boxes, &beta_a, &beta_b, cfg.half_expand);
         let n_t = trk_indices.len();
         let n_d = det_indices.len();
         let mut cost = vec![vec![1e6_f64; n_d]; n_t];
@@ -364,12 +447,38 @@ impl RustUnifiedTracker {
         for (r, &ti) in trk_indices.iter().enumerate() {
             let trk = &self.tracks[ti];
             let [tx1, ty1, tx2, ty2] = trk.xyxy;
-            let t_area = (tx2 - tx1).max(1e-3) * (ty2 - ty1).max(1e-3);
-            let vx = trk.state.mean[4];
-            let vy = trk.state.mean[5];
-            let speed = vx.hypot(vy);
-            let txc = 0.5 * (tx1 + tx2);
-            let tyc = 0.5 * (ty1 + ty2);
+            let tw = (tx2 - tx1).max(1e-3);
+            let th = (ty2 - ty1).max(1e-3);
+            let t_area = tw * th;
+            let (vx, vy, speed, txc, tyc, w_trk) = if cfg.direction_obs_anchor {
+                let obs_speed = trk.obs_vel_xy[0].hypot(trk.obs_vel_xy[1]);
+                let (ux, uy, sp) = if obs_speed >= cfg.min_direction_speed_px {
+                    (trk.obs_vel_xy[0], trk.obs_vel_xy[1], obs_speed)
+                } else {
+                    let kvx = trk.state.mean[4];
+                    let kvy = trk.state.mean[5];
+                    (kvx, kvy, kvx.hypot(kvy))
+                };
+                (
+                    ux,
+                    uy,
+                    sp,
+                    trk.last_obs_xy[0],
+                    trk.last_obs_xy[1],
+                    trk.state.mean[2].max(1.0),
+                )
+            } else {
+                let kvx = trk.state.mean[4];
+                let kvy = trk.state.mean[5];
+                (
+                    kvx,
+                    kvy,
+                    kvx.hypot(kvy),
+                    0.5 * (tx1 + tx2),
+                    0.5 * (ty1 + ty2),
+                    tw,
+                )
+            };
 
             for (c, &dj) in det_indices.iter().enumerate() {
                 let det = &dets[dj];
@@ -416,21 +525,48 @@ impl RustUnifiedTracker {
                 let disp_y = dyc - tyc;
                 let disp_norm = disp_x.hypot(disp_y);
 
-                if cfg.direction_gate_enabled
-                    && speed >= cfg.min_direction_speed_px
-                    && disp_norm > 1e-6
-                {
-                    let cos_v = (vx * disp_x + vy * disp_y) / (speed * disp_norm);
-                    if cos_v < cfg.cos_thres {
-                        continue;
+                let ocm_cost = if cfg.direction_obs_anchor {
+                    let mut c_val = 0.0;
+                    if use_direction_gate
+                        && trk.hits >= cfg.min_consecutive_frames
+                        && speed >= cfg.min_direction_speed_px
+                        && disp_norm > 0.25 * w_trk
+                    {
+                        let cos_v = (vx * disp_x + vy * disp_y) / (speed * disp_norm);
+                        let hard_cos = cfg.cos_thres.min(-0.75);
+                        if cfg.direction_gate_enabled
+                            && disp_norm > 0.60 * w_trk
+                            && speed >= 4.0
+                            && cos_v < hard_cos
+                        {
+                            continue;
+                        }
+                        if cfg.ocm_weight > 0.0 && disp_norm > 0.35 * w_trk && cos_v < 0.0 {
+                            c_val = cfg.ocm_weight * (-cos_v);
+                        }
                     }
-                }
+                    c_val
+                } else {
+                    if use_direction_gate
+                        && cfg.direction_gate_enabled
+                        && speed >= cfg.min_direction_speed_px
+                        && disp_norm > 1e-6
+                    {
+                        let cos_v = (vx * disp_x + vy * disp_y) / (speed * disp_norm);
+                        if cos_v < cfg.cos_thres {
+                            continue;
+                        }
+                    }
 
-                let mut ocm_cost = 0.0;
-                if cfg.ocm_weight > 0.0 && speed > 1e-6 && disp_norm > 1e-6 {
-                    let cos_v = ((vx * disp_x + vy * disp_y) / (speed * disp_norm)).clamp(-1.0, 1.0);
-                    ocm_cost = cfg.ocm_weight * (1.0 - cos_v);
-                }
+                    let mut c_val = 0.0;
+                    if use_direction_gate && cfg.ocm_weight > 0.0 && speed > 1e-6 && disp_norm > 1e-6
+                    {
+                        let cos_v =
+                            ((vx * disp_x + vy * disp_y) / (speed * disp_norm)).clamp(-1.0, 1.0);
+                        c_val = cfg.ocm_weight * (1.0 - cos_v);
+                    }
+                    c_val
+                };
 
                 cost[r][c] = (1.0 - sim) + ocm_cost;
             }
@@ -442,55 +578,127 @@ impl RustUnifiedTracker {
             .collect()
     }
 
-    fn apply_match(&mut self, trk_idx: usize, det: &DetectionInput, frame_idx: i64, ts_ms: i64) {
+    fn apply_match(
+        &mut self,
+        trk_idx: usize,
+        det: &DetectionInput,
+        frame_idx: i64,
+        ts_ms: i64,
+        count_hit: bool,
+    ) {
         let cfg = &self.config;
-        let was_lost = self.tracks[trk_idx].time_since_update > 1;
-        let gap = frame_idx - self.tracks[trk_idx].last_obs_frame;
-        if cfg.enable_oru && was_lost && gap > 1 {
-            let [ox1, oy1, ox2, oy2] = self.tracks[trk_idx].last_obs_xyxy;
-            let [dx1, dy1, dx2, dy2] = det.xyxy;
-            let alpha = ((gap - 1) as f64) / (gap as f64);
-            let interp = [
-                ox1 + alpha * (dx1 - ox1),
-                oy1 + alpha * (dy1 - oy1),
-                ox2 + alpha * (dx2 - ox2),
-                oy2 + alpha * (dy2 - oy2),
-            ];
-            self.tracks[trk_idx].state =
-                update_kalman(&self.tracks[trk_idx].state, interp, det.conf * 0.5, &cfg.kalman);
-        }
-
         let conf_val = if cfg.kalman.nsa_inv_conf_var {
             det.conf.clamp(0.0, 1.0)
         } else {
             det.conf
         };
+        let was_lost = self.tracks[trk_idx].time_since_update > 1;
+        let gap = frame_idx - self.tracks[trk_idx].last_obs_frame;
+
+        if cfg.enable_oru && cfg.oru_obs_anchor_interp && gap >= 2 {
+            let [ox1, oy1, ox2, oy2] = self.tracks[trk_idx].last_obs_xyxy;
+            let [dx1, dy1, dx2, dy2] = det.xyxy;
+            let x0 = 0.5 * (ox1 + ox2);
+            let y0 = 0.5 * (oy1 + oy2);
+            let w0 = (ox2 - ox1).max(1.0);
+            let h0 = (oy2 - oy1).max(1.0);
+            let mx = 0.5 * (dx1 + dx2);
+            let my = 0.5 * (dy1 + dy2);
+            let mw = (dx2 - dx1).max(1.0);
+            let mh = (dy2 - dy1).max(1.0);
+            let mut st_oru = self.tracks[trk_idx].last_obs_state.clone();
+            let inv_gap = 1.0 / (gap as f64);
+            for step_k in 1..gap {
+                let frac = (step_k as f64) * inv_gap;
+                st_oru = predict_kalman(&st_oru, &cfg.kalman, false);
+                let cx_k = x0 + frac * (mx - x0);
+                let cy_k = y0 + frac * (my - y0);
+                let w_k = w0 + frac * (mw - w0);
+                let h_k = h0 + frac * (mh - h0);
+                let virt_box = [
+                    cx_k - 0.5 * w_k,
+                    cy_k - 0.5 * h_k,
+                    cx_k + 0.5 * w_k,
+                    cy_k + 0.5 * h_k,
+                ];
+                st_oru = update_kalman(&st_oru, virt_box, conf_val, &cfg.kalman);
+            }
+            st_oru = predict_kalman(&st_oru, &cfg.kalman, false);
+            self.tracks[trk_idx].state = update_kalman(&st_oru, det.xyxy, conf_val, &cfg.kalman);
+        } else {
+            if cfg.enable_oru && was_lost && gap > 1 {
+                let [ox1, oy1, ox2, oy2] = self.tracks[trk_idx].last_obs_xyxy;
+                let [dx1, dy1, dx2, dy2] = det.xyxy;
+                let alpha = ((gap - 1) as f64) / (gap as f64);
+                let interp = [
+                    ox1 + alpha * (dx1 - ox1),
+                    oy1 + alpha * (dy1 - oy1),
+                    ox2 + alpha * (dx2 - ox2),
+                    oy2 + alpha * (dy2 - oy2),
+                ];
+                self.tracks[trk_idx].state =
+                    update_kalman(&self.tracks[trk_idx].state, interp, det.conf * 0.5, &cfg.kalman);
+            }
+            self.tracks[trk_idx].state =
+                update_kalman(&self.tracks[trk_idx].state, det.xyxy, conf_val, &cfg.kalman);
+        }
+
         let min_box = cfg.kalman.min_box_size;
         let closed_stats = cfg.closed_track_confirmed_stats;
-        self.tracks[trk_idx].state =
-            update_kalman(&self.tracks[trk_idx].state, det.xyxy, conf_val, &cfg.kalman);
         self.tracks[trk_idx].xyxy = state_to_xyxy(&self.tracks[trk_idx].state.mean, min_box);
         self.tracks[trk_idx].conf = conf_val;
-        self.tracks[trk_idx].hits += 1;
+        if count_hit {
+            self.tracks[trk_idx].hits += 1;
+        }
         self.tracks[trk_idx].time_since_update = 0;
         self.tracks[trk_idx].last_obs_xyxy = det.xyxy;
         self.tracks[trk_idx].last_obs_frame = frame_idx;
+        self.tracks[trk_idx].last_obs_state = self.tracks[trk_idx].state.clone();
+        let nx = 0.5 * (det.xyxy[0] + det.xyxy[2]);
+        let ny = 0.5 * (det.xyxy[1] + det.xyxy[3]);
+        self.tracks[trk_idx].last_obs_xy = [nx, ny];
+        self.tracks[trk_idx].obs_history.push((frame_idx, nx, ny));
+        if self.tracks[trk_idx].obs_history.len() > 3 {
+            self.tracks[trk_idx].obs_history.remove(0);
+        }
+        let (ref_f, ox, oy) = self.tracks[trk_idx].obs_history[0];
+        let dt = (frame_idx - ref_f).max(1) as f64;
+        self.tracks[trk_idx].obs_vel_xy = [(nx - ox) / dt, (ny - oy) / dt];
 
         if cfg.enable_class_voting {
+            let decay = cfg.class_vote_decay;
+            let cur_cls = self.tracks[trk_idx].class_id;
             let votes = &mut self.tracks[trk_idx].class_votes;
+            if decay < 1.0 {
+                for val in votes.values_mut() {
+                    *val *= decay;
+                }
+            }
             let entry = votes.entry(det.class_id).or_insert(0.0);
             *entry += conf_val;
 
-            let mut best_cls = det.class_id;
-            let mut best_score = f64::NEG_INFINITY;
-            for (&cid, &score) in votes.iter() {
-                // BTreeMap iterates cid ascending, so strict `score > best_score` breaks ties by lowest cid.
-                if score > best_score {
-                    best_score = score;
-                    best_cls = cid;
+            if decay < 1.0 {
+                let mut best_cls = cur_cls;
+                let mut best_score = votes.get(&best_cls).copied().unwrap_or(0.0);
+                for (&cid, &score) in votes.iter() {
+                    if score > best_score + 1e-12 {
+                        best_score = score;
+                        best_cls = cid;
+                    }
                 }
+                self.tracks[trk_idx].class_id = best_cls;
+            } else {
+                let mut best_cls = det.class_id;
+                let mut best_score = f64::NEG_INFINITY;
+                for (&cid, &score) in votes.iter() {
+                    // BTreeMap iterates cid ascending, so strict `score > best_score` breaks ties by lowest cid.
+                    if score > best_score {
+                        best_score = score;
+                        best_cls = cid;
+                    }
+                }
+                self.tracks[trk_idx].class_id = best_cls;
             }
-            self.tracks[trk_idx].class_id = best_cls;
         } else {
             self.tracks[trk_idx].class_id = det.class_id;
         }
@@ -498,7 +706,8 @@ impl RustUnifiedTracker {
         let fast_hit = cfg
             .fast_confirm_conf
             .is_some_and(|thres| det.conf >= thres);
-        let need_confirm_id = !self.tracks[trk_idx].confirmed
+        let need_confirm_id = count_hit
+            && !self.tracks[trk_idx].confirmed
             && (self.tracks[trk_idx].hits >= cfg.min_consecutive_frames || fast_hit);
         if need_confirm_id {
             self.tracks[trk_idx].confirmed = true;
@@ -526,27 +735,55 @@ impl RustUnifiedTracker {
         }
     }
 
-    fn suppress_duplicates(&mut self) {
+    fn suppress_duplicates(&mut self, frame_wh: Option<(i64, i64)>) {
         let cfg = &self.config;
         if !cfg.enable_dup_suppression || self.tracks.len() < 2 {
             return;
         }
-        let confirmed_indices: Vec<usize> = self
+        let mut confirmed_indices: Vec<usize> = self
             .tracks
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| if t.confirmed { Some(i) } else { None })
+            .filter_map(|(i, t)| {
+                if t.confirmed && (!cfg.dedup_active_only || t.time_since_update == 0) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
             .collect();
         if confirmed_indices.len() < 2 {
             return;
         }
+        if cfg.dedup_rank_hits_age_conf {
+            confirmed_indices.sort_by(|&a, &b| {
+                let ta = &self.tracks[a];
+                let tb = &self.tracks[b];
+                tb.hits
+                    .cmp(&ta.hits)
+                    .then_with(|| tb.age_frames.cmp(&ta.age_frames))
+                    .then_with(|| tb.conf.total_cmp(&ta.conf))
+            });
+        }
+        let boxes: Vec<[f64; 4]> = confirmed_indices
+            .iter()
+            .map(|&i| {
+                if cfg.dedup_rank_hits_age_conf && cfg.clip_predicted_boxes {
+                    clip_xyxy(self.tracks[i].xyxy, frame_wh, cfg.kalman.min_box_size)
+                } else {
+                    self.tracks[i].xyxy
+                }
+            })
+            .collect();
+
         let mut drop_set = BTreeSet::new();
         for a_pos in 0..confirmed_indices.len() {
             let ia = confirmed_indices[a_pos];
             if drop_set.contains(&ia) {
                 continue;
             }
-            for &ib in &confirmed_indices[(a_pos + 1)..] {
+            for b_pos in (a_pos + 1)..confirmed_indices.len() {
+                let ib = confirmed_indices[b_pos];
                 if drop_set.contains(&ib) {
                     continue;
                 }
@@ -555,28 +792,32 @@ impl RustUnifiedTracker {
                 if !classes_compatible(ta.class_id, tb.class_id, cfg) {
                     continue;
                 }
-                let iou = box_iou_raw(ta.xyxy, tb.xyxy);
-                let iomin = box_iomin_raw(ta.xyxy, tb.xyxy);
+                let iou = box_iou_raw(boxes[a_pos], boxes[b_pos]);
+                let iomin = box_iomin_raw(boxes[a_pos], boxes[b_pos]);
                 let is_dup = iou >= cfg.dup_track_iou_thres
                     || (iou >= cfg.dup_track_nested_iou && iomin >= cfg.dup_track_nested_iomin);
                 if !is_dup {
                     continue;
                 }
-                let key_a = (
-                    ta.hits,
-                    -(ta.time_since_update as isize),
-                    -(ta.track_id.unwrap_or(0)),
-                );
-                let key_b = (
-                    tb.hits,
-                    -(tb.time_since_update as isize),
-                    -(tb.track_id.unwrap_or(0)),
-                );
-                if key_a >= key_b {
+                if cfg.dedup_rank_hits_age_conf {
                     drop_set.insert(ib);
                 } else {
-                    drop_set.insert(ia);
-                    break;
+                    let key_a = (
+                        ta.hits,
+                        -(ta.time_since_update as isize),
+                        -(ta.track_id.unwrap_or(0)),
+                    );
+                    let key_b = (
+                        tb.hits,
+                        -(tb.time_since_update as isize),
+                        -(tb.track_id.unwrap_or(0)),
+                    );
+                    if key_a >= key_b {
+                        drop_set.insert(ib);
+                    } else {
+                        drop_set.insert(ia);
+                        break;
+                    }
                 }
             }
         }
@@ -635,11 +876,16 @@ impl RustUnifiedTracker {
         if active.is_empty() {
             return Vec::new();
         }
+        let min_sz = if cfg.clip_predicted_boxes {
+            cfg.kalman.min_box_size
+        } else {
+            1e-3
+        };
         let clipped: Vec<[f64; 4]> = active
             .iter()
             .map(|t| {
                 if cfg.clip_to_frame {
-                    clip_xyxy(t.xyxy, frame_wh)
+                    clip_xyxy(t.xyxy, frame_wh, min_sz)
                 } else {
                     t.xyxy
                 }
@@ -703,6 +949,8 @@ impl RustUnifiedTracker {
         };
         let mut votes = BTreeMap::new();
         votes.insert(det.class_id, conf_val);
+        let obs_xy = [0.5 * (det.xyxy[0] + det.xyxy[2]), 0.5 * (det.xyxy[1] + det.xyxy[3])];
+        let last_obs_state = state.clone();
         Tracklet {
             internal_id: iid,
             track_id: tid,
@@ -718,8 +966,318 @@ impl RustUnifiedTracker {
             last_ts_ms: ts_ms,
             last_obs_xyxy: det.xyxy,
             last_obs_frame: frame_idx,
+            last_obs_state,
+            last_obs_xy: obs_xy,
+            obs_history: vec![(frame_idx, obs_xy[0], obs_xy[1])],
+            obs_vel_xy: [0.0, 0.0],
             class_votes: votes,
             confirmed_frames: if confirmed { 1 } else { 0 },
+        }
+    }
+
+    fn spawn_blocked_by_guard(
+        &self,
+        det: &DetectionInput,
+        guard_entries: &[([f64; 4], i64)],
+    ) -> bool {
+        let cfg = &self.config;
+        if !cfg.enable_spawn_guard || guard_entries.is_empty() {
+            return false;
+        }
+        for &(gb, gc) in guard_entries {
+            if !classes_compatible(det.class_id, gc, cfg) {
+                continue;
+            }
+            let iou = box_iou_raw(det.xyxy, gb);
+            if iou >= cfg.spawn_overlap_iou_max {
+                return true;
+            }
+            if cfg.spawn_nested_guard && iou >= 0.35 && box_iomin_raw(det.xyxy, gb) >= 0.80 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_p2_per_class_deferred(
+        &mut self,
+        dets: &[DetectionInput],
+        high_indices: &[usize],
+        low_indices: &[usize],
+        frame_idx: i64,
+        ts_ms: i64,
+        frame_wh: Option<(i64, i64)>,
+    ) {
+        let cfg = self.config.clone();
+        let mut cid_set = BTreeSet::new();
+        for t in &self.tracks {
+            cid_set.insert(t.class_id);
+        }
+        for d in dets {
+            cid_set.insert(d.class_id);
+        }
+        let cids: Vec<i64> = cid_set.into_iter().collect();
+
+        let mut matched_trks = BTreeSet::new();
+        let mut used_dets = BTreeSet::new();
+        let mut unmatched_confirmed_all: Vec<usize> = Vec::new();
+        let mut unmatched_high_dets_all: Vec<usize> = Vec::new();
+
+        for cid in cids {
+            let cls_trks: Vec<usize> = self
+                .tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| if t.class_id == cid { Some(i) } else { None })
+                .collect();
+            let cls_high: Vec<usize> = high_indices
+                .iter()
+                .copied()
+                .filter(|&j| dets[j].class_id == cid)
+                .collect();
+            let cls_low: Vec<usize> = low_indices
+                .iter()
+                .copied()
+                .filter(|&j| dets[j].class_id == cid)
+                .collect();
+
+            let confirmed_active: Vec<usize> = cls_trks
+                .iter()
+                .copied()
+                .filter(|&i| self.tracks[i].confirmed && self.tracks[i].time_since_update == 1)
+                .collect();
+            let confirmed_lost: Vec<usize> = cls_trks
+                .iter()
+                .copied()
+                .filter(|&i| self.tracks[i].confirmed && self.tracks[i].time_since_update > 1)
+                .collect();
+            let tentative_trks: Vec<usize> = cls_trks
+                .iter()
+                .copied()
+                .filter(|&i| !self.tracks[i].confirmed)
+                .collect();
+
+            // Stage 1 (flat beta_1)
+            for (ti, dj) in self.match_stage(
+                &confirmed_active,
+                &cls_high,
+                dets,
+                cfg.beta_1,
+                cfg.min_biou_s1,
+                frame_wh,
+                false,
+                false,
+            ) {
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
+                matched_trks.insert(ti);
+                used_dets.insert(dj);
+            }
+
+            // Stage 2 (perspective b_base + direction gate)
+            let rem_high: Vec<usize> = cls_high
+                .iter()
+                .copied()
+                .filter(|j| !used_dets.contains(j))
+                .collect();
+            let mut s2_tracks: Vec<usize> = confirmed_active
+                .iter()
+                .copied()
+                .filter(|i| !matched_trks.contains(i))
+                .collect();
+            s2_tracks.extend(confirmed_lost.iter().copied());
+            for (ti, dj) in self.match_stage(
+                &s2_tracks,
+                &rem_high,
+                dets,
+                cfg.b_base,
+                cfg.min_biou_s2,
+                frame_wh,
+                true,
+                true,
+            ) {
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
+                matched_trks.insert(ti);
+                used_dets.insert(dj);
+            }
+
+            // Stage 3a & 3a-ext against low_dets
+            let rem_s2_trks: Vec<usize> = s2_tracks
+                .iter()
+                .copied()
+                .filter(|i| !matched_trks.contains(i))
+                .collect();
+            let s3_recent: Vec<usize> = rem_s2_trks
+                .iter()
+                .copied()
+                .filter(|&i| self.tracks[i].time_since_update <= 2)
+                .collect();
+            let s3_ext: Vec<usize> = rem_s2_trks
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let tsu = self.tracks[i].time_since_update;
+                    tsu > 2 && tsu <= cfg.stage3_max_tsu
+                })
+                .collect();
+            let still_lost: Vec<usize> = rem_s2_trks
+                .iter()
+                .copied()
+                .filter(|&i| self.tracks[i].time_since_update > cfg.stage3_max_tsu)
+                .collect();
+
+            if cfg.enable_stage4_low && !s3_recent.is_empty() && !cls_low.is_empty() {
+                for (ti, dj) in self.match_stage(
+                    &s3_recent,
+                    &cls_low,
+                    dets,
+                    cfg.b_base,
+                    cfg.min_biou_s3,
+                    frame_wh,
+                    true,
+                    true,
+                ) {
+                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
+                    matched_trks.insert(ti);
+                    used_dets.insert(dj);
+                }
+            }
+
+            let rem_low: Vec<usize> = cls_low
+                .iter()
+                .copied()
+                .filter(|j| !used_dets.contains(j))
+                .collect();
+            if cfg.enable_stage3_ext
+                && cfg.enable_stage4_low
+                && !s3_ext.is_empty()
+                && !rem_low.is_empty()
+            {
+                for (ti, dj) in self.match_stage(
+                    &s3_ext,
+                    &rem_low,
+                    dets,
+                    cfg.b_base,
+                    cfg.min_biou_s3.max(0.25),
+                    frame_wh,
+                    true,
+                    true,
+                ) {
+                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
+                    matched_trks.insert(ti);
+                    used_dets.insert(dj);
+                }
+            }
+
+            unmatched_confirmed_all.extend(s3_recent.into_iter().filter(|i| !matched_trks.contains(i)));
+            unmatched_confirmed_all.extend(s3_ext.into_iter().filter(|i| !matched_trks.contains(i)));
+            unmatched_confirmed_all.extend(still_lost);
+
+            // Stage 4 (tentative vs remaining high)
+            let rem_high: Vec<usize> = cls_high
+                .iter()
+                .copied()
+                .filter(|j| !used_dets.contains(j))
+                .collect();
+            for (ti, dj) in self.match_stage(
+                &tentative_trks,
+                &rem_high,
+                dets,
+                cfg.beta_1,
+                cfg.min_biou_s1,
+                frame_wh,
+                false,
+                false,
+            ) {
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
+                matched_trks.insert(ti);
+                used_dets.insert(dj);
+            }
+
+            // Stage 4b (tentative vs remaining low, count_hit=false)
+            let rem_tent: Vec<usize> = tentative_trks
+                .iter()
+                .copied()
+                .filter(|i| !matched_trks.contains(i))
+                .collect();
+            let rem_low: Vec<usize> = cls_low
+                .iter()
+                .copied()
+                .filter(|j| !used_dets.contains(j))
+                .collect();
+            if let Some(s4b_biou) = cfg.stage4_tentative_low_biou {
+                if !rem_tent.is_empty() && !rem_low.is_empty() {
+                    for (ti, dj) in self.match_stage(
+                        &rem_tent,
+                        &rem_low,
+                        dets,
+                        cfg.beta_1,
+                        cfg.min_biou_s3.max(s4b_biou),
+                        frame_wh,
+                        false,
+                        false,
+                    ) {
+                        self.apply_match(ti, &dets[dj], frame_idx, ts_ms, false);
+                        matched_trks.insert(ti);
+                        used_dets.insert(dj);
+                    }
+                }
+            }
+
+            unmatched_high_dets_all.extend(cls_high.into_iter().filter(|j| !used_dets.contains(j)));
+        }
+
+        // Stage 3b: deferred cross-class compatible recovery
+        if cfg.cross_class_matching
+            && !unmatched_confirmed_all.is_empty()
+            && !unmatched_high_dets_all.is_empty()
+        {
+            for (ti, dj) in self.match_stage(
+                &unmatched_confirmed_all,
+                &unmatched_high_dets_all,
+                dets,
+                cfg.b_base,
+                cfg.min_biou_s2.max(cfg.cross_class_min_biou),
+                frame_wh,
+                true,
+                true,
+            ) {
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
+                matched_trks.insert(ti);
+                used_dets.insert(dj);
+            }
+        }
+
+        self.prune_expired();
+        self.suppress_duplicates(frame_wh);
+
+        let mut guard_entries: Vec<([f64; 4], i64)> = self
+            .tracks
+            .iter()
+            .filter(|t| t.confirmed && t.time_since_update == 0)
+            .map(|t| {
+                let b = if cfg.clip_predicted_boxes {
+                    clip_xyxy(t.xyxy, frame_wh, cfg.kalman.min_box_size)
+                } else {
+                    t.xyxy
+                };
+                (b, t.class_id)
+            })
+            .collect();
+
+        for dj in unmatched_high_dets_all {
+            if used_dets.contains(&dj) {
+                continue;
+            }
+            let det = &dets[dj];
+            if det.conf < cfg.activation_thres {
+                continue;
+            }
+            if self.spawn_blocked_by_guard(det, &guard_entries) {
+                continue;
+            }
+            let spawned = self.spawn_tracklet(det, frame_idx, ts_ms);
+            self.tracks.push(spawned);
+            guard_entries.push((det.xyxy, det.class_id));
         }
     }
 
@@ -792,8 +1350,11 @@ impl RustUnifiedTracker {
                 dets,
                 self.config.beta_1,
                 self.config.min_biou_s1,
+                None,
+                true,
+                true,
             ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
                 matched_trks.insert(ti);
                 used_dets.insert(dj);
                 matched_order.push(ti);
@@ -816,8 +1377,11 @@ impl RustUnifiedTracker {
                 dets,
                 self.config.b_base,
                 self.config.min_biou_s2,
+                None,
+                true,
+                true,
             ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
                 matched_trks.insert(ti);
                 used_dets.insert(dj);
                 matched_order.push(ti);
@@ -843,8 +1407,11 @@ impl RustUnifiedTracker {
                     dets,
                     2.0 * self.config.b_base,
                     self.config.min_biou_s3,
+                    None,
+                    true,
+                    true,
                 ) {
-                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
                     matched_trks.insert(ti);
                     used_dets.insert(dj);
                     matched_order.push(ti);
@@ -871,8 +1438,11 @@ impl RustUnifiedTracker {
                     dets,
                     self.config.beta_1,
                     s4_min_biou,
+                    None,
+                    true,
+                    true,
                 ) {
-                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
                     matched_trks.insert(ti);
                     used_dets.insert(dj);
                     matched_order.push(ti);
@@ -890,8 +1460,11 @@ impl RustUnifiedTracker {
                 dets,
                 tent_beta,
                 self.config.tentative_iou_threshold,
+                None,
+                true,
+                true,
             ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
                 matched_trks.insert(ti);
                 used_dets.insert(dj);
                 matched_order.push(ti);
@@ -985,13 +1558,18 @@ impl RustUnifiedTracker {
             dets.push(d);
         }
 
-        self.apply_cmc_and_predict(affine_warp.as_ref(), true);
+        self.apply_cmc_and_predict(affine_warp.as_ref(), true, frame_wh);
 
+        let high_floor = if self.config.match_high_uses_activation_floor {
+            self.config.high_conf.min(self.config.activation_thres)
+        } else {
+            self.config.high_conf
+        };
         let high_indices: Vec<usize> = dets
             .iter()
             .enumerate()
             .filter_map(|(i, d)| {
-                if d.conf >= self.config.high_conf {
+                if d.conf >= high_floor {
                     Some(i)
                 } else {
                     None
@@ -1002,7 +1580,7 @@ impl RustUnifiedTracker {
             .iter()
             .enumerate()
             .filter_map(|(i, d)| {
-                if d.conf >= self.config.conf_low && d.conf < self.config.high_conf {
+                if d.conf >= self.config.conf_low && d.conf < high_floor {
                     Some(i)
                 } else {
                     None
@@ -1010,9 +1588,21 @@ impl RustUnifiedTracker {
             })
             .collect();
 
+        if self.config.p2_per_class_deferred {
+            self.update_p2_per_class_deferred(
+                &dets,
+                &high_indices,
+                &low_indices,
+                frame_idx,
+                ts_ms,
+                frame_wh,
+            );
+            return Ok(self.build_outputs(frame_wh, false));
+        }
+
         if self.config.per_class_order && !self.config.cross_class_matching {
             self.update_per_class(&dets, &high_indices, &low_indices, frame_idx, ts_ms);
-            self.suppress_duplicates();
+            self.suppress_duplicates(frame_wh);
             self.prune_expired();
             return Ok(self.build_outputs(frame_wh, false));
         }
@@ -1055,9 +1645,12 @@ impl RustUnifiedTracker {
             &dets,
             self.config.beta_1,
             self.config.min_biou_s1,
+            frame_wh,
+            true,
+            true,
         );
         for (ti, dj) in s1_pairs {
-            self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+            self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
             matched_trks.insert(ti);
             used_dets.insert(dj);
         }
@@ -1080,9 +1673,12 @@ impl RustUnifiedTracker {
             &dets,
             self.config.b_base,
             self.config.min_biou_s2,
+            frame_wh,
+            true,
+            true,
         );
         for (ti, dj) in s2_pairs {
-            self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+            self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
             matched_trks.insert(ti);
             used_dets.insert(dj);
         }
@@ -1108,9 +1704,12 @@ impl RustUnifiedTracker {
                 &dets,
                 2.0 * self.config.b_base,
                 self.config.min_biou_s3,
+                frame_wh,
+                true,
+                true,
             );
             for (ti, dj) in s3_pairs {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
                 matched_trks.insert(ti);
                 used_dets.insert(dj);
             }
@@ -1141,9 +1740,12 @@ impl RustUnifiedTracker {
                 &dets,
                 self.config.beta_1,
                 s4_min_biou,
+                frame_wh,
+                true,
+                true,
             );
             for (ti, dj) in s4_pairs {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
                 matched_trks.insert(ti);
                 used_dets.insert(dj);
             }
@@ -1169,9 +1771,12 @@ impl RustUnifiedTracker {
             &dets,
             tent_beta,
             self.config.tentative_iou_threshold,
+            frame_wh,
+            true,
+            true,
         );
         for (ti, dj) in tent_pairs {
-            self.apply_match(ti, &dets[dj], frame_idx, ts_ms);
+            self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
             matched_trks.insert(ti);
             used_dets.insert(dj);
         }
@@ -1208,7 +1813,7 @@ impl RustUnifiedTracker {
             self.tracks.push(spawned);
         }
 
-        self.suppress_duplicates();
+        self.suppress_duplicates(frame_wh);
         self.prune_expired();
         Ok(self.build_outputs(frame_wh, false))
     }
@@ -1221,11 +1826,12 @@ impl RustUnifiedTracker {
         is_stride_skip: bool,
         affine_warp: Option<[[f64; 3]; 2]>,
     ) -> Vec<TrackOutputRecord> {
-        self.apply_cmc_and_predict(affine_warp.as_ref(), !is_stride_skip);
+        self.apply_cmc_and_predict(affine_warp.as_ref(), !is_stride_skip, frame_wh);
         if !is_stride_skip {
             self.prune_expired();
         }
-        self.build_outputs(frame_wh, self.config.emit_coasting_on_predict_only)
+        let include_coasting = !is_stride_skip && self.config.emit_coasting_on_predict_only;
+        self.build_outputs(frame_wh, include_coasting)
     }
 
     pub fn pop_closed_tracks(&mut self) -> Vec<ClosedTrackRecord> {

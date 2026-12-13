@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class MotionGateConfig(BaseModel):
@@ -21,6 +21,14 @@ class MotionGateConfig(BaseModel):
     min_changed_ratio: float = Field(default=0.01, ge=0.0, le=1.0)
     hold_frames: int = Field(default=4, ge=0)
     max_skip_frames: int = Field(default=15, ge=0)
+    blur_ksize: int | None = Field(default=None, ge=3)
+
+    @field_validator("blur_ksize")
+    @classmethod
+    def _check_odd_blur(cls, value: int | None) -> int | None:
+        if value is not None and value % 2 == 0:
+            raise ValueError(f"blur_ksize must be odd, got {value}")
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +72,9 @@ class MotionGate:
             interpolation=cv2.INTER_AREA,
         )
         gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        if self.config.blur_ksize is not None:
+            k = int(self.config.blur_ksize)
+            gray = cv2.GaussianBlur(gray, (k, k), 0.0)
 
         if self._prev_gray is None:
             self._prev_gray = gray
