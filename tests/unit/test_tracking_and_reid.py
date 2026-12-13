@@ -21,7 +21,10 @@ from cv_edge_sdk.reid import (
     QdrantVectorGallery,
     TransitionEdge,
     WeightedQualityPooler,
+    compute_crop_sharpness,
+    compute_pairwise_max_iou,
     part_aware_cosine_sim,
+    point_in_polygon,
 )
 from cv_edge_sdk.tracking import (
     CMCConfig,
@@ -236,3 +239,212 @@ def test_qdrant_vector_gallery_memory_smoke() -> None:
     assert qgal.evict_older_than(250) == 1
     assert qgal.delete_by_uids(["u2"]) == 1
     assert len(qgal) == 0
+
+
+def test_cmc_edge_cases_and_kalman_inv_conf_var_modes() -> None:
+    cmc = SparseFlowCMC(CMCConfig(downscale=1.0, min_features=8, min_inliers=5))
+    # Invalid / empty / float32 frame
+    w_empty = cmc.estimate(np.zeros((0, 10, 3), dtype=np.uint8), frame_id=0, ts_ms=0)
+    assert np.allclose(w_empty, np.eye(2, 3))
+    assert cmc.last_fallback_reason == "empty_frame"
+
+    w_f32 = cmc.estimate(np.zeros((64, 64, 3), dtype=np.float32), frame_id=0, ts_ms=0)  # type: ignore[arg-type]
+    assert np.allclose(w_f32, np.eye(2, 3))
+    assert cmc.last_fallback_reason == "empty_frame"
+
+    # Textured 2D grayscale & 4-channel BGRA frames work
+    rng = np.random.default_rng(77)
+    gray0 = np.zeros((160, 200), dtype=np.uint8)
+    for _ in range(120):
+        cv2.circle(
+            gray0,
+            (int(rng.integers(15, 185)), int(rng.integers(15, 145))),
+            4,
+            int(rng.integers(100, 255)),
+            -1,
+        )
+    gray1 = cv2.warpAffine(
+        gray0, np.array([[1.0, 0.0, 5.0], [0.0, 1.0, -3.0]], dtype=np.float32), (200, 160)
+    )
+    cmc.estimate(gray0, frame_id=0, ts_ms=0)
+    w_gray = cmc.estimate(gray1, frame_id=1, ts_ms=40)
+    assert cmc.last_fallback_reason is None
+    assert abs(float(w_gray[0, 2]) - 5.0) < 1.0
+
+    bgra0 = cv2.cvtColor(gray0, cv2.COLOR_GRAY2BGRA)
+    bgra1 = cv2.cvtColor(gray1, cv2.COLOR_GRAY2BGRA)
+    cmc.reset()
+    cmc.estimate(bgra0, frame_id=0, ts_ms=0)
+    w_bgra = cmc.estimate(bgra1, frame_id=1, ts_ms=40)
+    assert cmc.last_fallback_reason is None
+    assert abs(float(w_bgra[1, 2]) + 3.0) < 1.0
+
+    # Non-monotonic frame_id and decreasing ts_ms
+    cmc.estimate(bgra1, frame_id=1, ts_ms=80)
+    assert cmc.last_fallback_reason == "non_monotonic_frame"
+    cmc.estimate(bgra1, frame_id=2, ts_ms=60)
+    assert cmc.last_fallback_reason == "non_monotonic_frame"
+
+    # Resolution change
+    cmc.estimate(np.zeros((120, 160, 3), dtype=np.uint8), frame_id=3, ts_ms=100)
+    assert cmc.last_fallback_reason == "resolution_changed"
+
+    # Kalman inv_conf_var, damp_pos_velocity=False, min_box_size=1.0, init_pos_uses_qp=True
+    k_cfg = KalmanConfig(
+        sigma_p=0.05,
+        sigma_qp=0.02,
+        sigma_s=0.05,
+        sigma_qs=0.02,
+        nsa_mode="inv_conf_var",
+        damp_pos_velocity=False,
+        min_box_size=1.0,
+        init_pos_uses_qp=True,
+        coasting_velocity_damping=0.5,
+    )
+    st = initiate_kalman((10.0, 20.0, 10.2, 20.2), k_cfg)
+    assert float(st.mean[2]) == 1.0 and float(st.mean[3]) == 1.0
+    expected_var_x = (2.0 * k_cfg.sigma_qp * 1.0) ** 2
+    assert np.isclose(float(st.cov[0, 0]), expected_var_x, rtol=1e-12)
+
+    # Lost predict keeps vx/vy, damps vw/vh, and clamps size >= 1.0 with non-negative velocity
+    st.mean[4] = 4.0
+    st.mean[5] = -2.0
+    st.mean[6] = -5.0
+    st.mean[7] = -3.0
+    st_lost = predict_kalman(st, k_cfg, is_lost=True)
+    assert float(st_lost.mean[4]) == 4.0
+    assert float(st_lost.mean[5]) == -2.0
+    assert float(st_lost.mean[2]) == 1.0
+    assert float(st_lost.mean[6]) == 0.0
+    assert float(st_lost.mean[7]) == 0.0
+
+    # Inv-conf NSA measurement update preserves SPD covariance
+    st_upd = update_kalman(st_lost, (14.0, 18.0, 34.0, 48.0), 0.8, k_cfg)
+    assert np.allclose(st_upd.cov, st_upd.cov.T, atol=1e-12)
+    assert float(np.min(np.linalg.eigvalsh(st_upd.cov))) > 0.0
+
+
+def test_reid_helpers_pooling_modes_topology_and_gallery_clear() -> None:
+    # point_in_polygon
+    tri = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    assert point_in_polygon((5.0, 5.0), tri) is True
+    assert point_in_polygon((15.0, 5.0), tri) is False
+    assert point_in_polygon((0.0, 5.0), tri) is True  # boundary edge
+    assert point_in_polygon((10.0, 10.0), tri) is True  # boundary vertex
+    assert point_in_polygon((1.0, 1.0), [(0.0, 0.0), (2.0, 2.0)]) is False
+
+    # compute_pairwise_max_iou
+    assert compute_pairwise_max_iou(np.zeros((0, 4), dtype=np.float64)).shape == (0,)
+    assert np.allclose(
+        compute_pairwise_max_iou(np.array([[0.0, 0.0, 10.0, 10.0]])),
+        np.array([0.0]),
+    )
+    ious = compute_pairwise_max_iou(
+        np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0],
+                [5.0, 0.0, 10.0, 10.0],
+                [100.0, 100.0, 10.0, 10.0],
+            ]
+        )
+    )
+    assert np.allclose(ious, np.array([1.0 / 3.0, 1.0 / 3.0, 0.0]), atol=1e-9)
+
+    # compute_crop_sharpness
+    tex = np.zeros((80, 80, 3), dtype=np.uint8)
+    for y in range(10, 70, 4):
+        for x in range(10, 70, 4):
+            if ((x + y) // 4) % 2 == 0:
+                tex[y : y + 4, x : x + 4] = 220
+    raw_sharp = compute_crop_sharpness(tex, (10.0, 10.0, 70.0, 70.0))
+    assert raw_sharp > 10.0
+    norm_sharp = compute_crop_sharpness(
+        tex, (10.0, 10.0, 70.0, 70.0), sharpness_ref=raw_sharp * 2.0
+    )
+    assert abs(norm_sharp - 0.5) < 1e-6
+    assert compute_crop_sharpness(tex, (10.0, 10.0, 11.0, 11.0)) == 0.0
+    assert compute_crop_sharpness(tex, (200.0, 200.0, 220.0, 220.0)) == 0.0
+    with pytest.raises(ValueError):
+        compute_crop_sharpness(np.zeros((16,), dtype=np.uint8), (0.0, 0.0, 4.0, 4.0))
+
+    # WeightedQualityPooler.pool modes & validation
+    e0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    e1 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    e2 = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    sm = WeightedQualityPooler.pool(
+        [e0, e1, e2],
+        [0.1, 0.9, 0.2],
+        mode="softmax",
+        gamma=4.0,
+        expected_dim=4,
+        max_samples=2,
+    )
+    assert abs(float(np.linalg.norm(sm)) - 1.0) < 1e-6
+    assert float(sm[0]) == 0.0 and float(sm[1]) > float(sm[2])
+
+    qw = WeightedQualityPooler.pool([e0, e1], [0.2, 0.8], mode="quality_weighted", expected_dim=4)
+    assert abs(float(np.linalg.norm(qw)) - 1.0) < 1e-6
+
+    um = WeightedQualityPooler.pool(
+        np.stack([e0, e1, e2]),
+        [0.1, 0.9, 0.2],
+        mode="uniform_mean",
+        max_samples=2,
+        expected_dim=4,
+    )
+    assert float(um[0]) == 0.0 and np.isclose(float(um[1]), float(um[2]), atol=1e-6)
+
+    for bad_embs, bad_quals in [
+        ([], []),
+        (np.array([[1.0, 0.0]], dtype=np.float32), [True]),
+        (np.array([[float("nan"), 0.0]], dtype=np.float32), [1.0]),
+        (np.array([[1.0, 0.0]], dtype=np.float32), [1.0]),  # wrong expected_dim=4
+        (np.array([[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]], dtype=np.float32), [1.0, 1.0]),
+    ]:
+        with pytest.raises(AppError) as pool_exc:
+            WeightedQualityPooler.pool(bad_embs, bad_quals, mode="uniform_mean", expected_dim=4)
+        assert pool_exc.value.code_str == "CV_MTMC_001"
+
+    # CameraProjector & CameraCalib extensions
+    h_id = np.eye(3, dtype=np.float64)
+    ext = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    proj = CameraProjector(
+        CameraCalib(
+            "c_ext",
+            (640, 480),
+            homography_3x3=h_id,
+            extrinsic_matrix=ext,
+            cam_origin_xyz=(0.0, 0.0, 100.0),
+            max_world_dist_m=15.0,
+            max_meters_per_pixel=None,
+            distance_2d=True,
+        )
+    )
+    assert proj.project_point((5.0, 3.0)) == (5.0, 3.0)
+    assert proj.project_point((-1.0, 3.0)) is None  # x_fwd <= 0 rejected
+    assert proj.project_point((float("nan"), 3.0)) is None
+
+    topo = CameraTopology(
+        [TransitionEdge("c1", "c2", min_dt_ms=100, max_dt_ms=5000, mu_ms=1200.0, sigma_ms=300.0)]
+    )
+    assert topo.check_pair("c1", "c2", 0, 1200).feasible is True
+
+    # PythonVectorGallery & QdrantVectorGallery allowed_camera_ids + clear
+    py_gal = PythonVectorGallery(dim=4)
+    q_gal = QdrantVectorGallery(collection_name="test_cam_clear", dim=4, location=":memory:")
+    for gal in (py_gal, q_gal):
+        gal.upsert("u1", "g1", "c1", "car", 0, 100, [1.0, 0.0, 0.0, 0.0])
+        gal.upsert("u2", "g2", "c2", "car", 0, 100, [0.99, 0.1, 0.0, 0.0])
+        hits_c1 = gal.search([1.0, 0.0, 0.0, 0.0], top_k=5, allowed_camera_ids=["c1"], min_sim=0.0)
+        assert [h.uid for h in hits_c1] == ["u1"]
+        assert gal.search([1.0, 0.0, 0.0, 0.0], top_k=5, allowed_camera_ids=[], min_sim=0.0) == []
+        gal.clear()
+        assert len(gal) == 0
+        assert gal.search([1.0, 0.0, 0.0, 0.0], top_k=5, min_sim=-1.0) == []

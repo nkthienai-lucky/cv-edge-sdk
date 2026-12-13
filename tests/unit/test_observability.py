@@ -126,6 +126,52 @@ def test_scrub_secrets_avoids_false_positive_on_plain_english_basic() -> None:
     assert scrub_secrets(b"password=mysecret") == "password=[REDACTED]"
 
 
+def test_scrub_secrets_extended_patterns_and_non_str_logger_msg() -> None:
+    # bytearray scrubbing
+    assert scrub_secrets(bytearray(b"token=abc123")) == "token=[REDACTED]"
+
+    # Substring sensitive key matching in dicts
+    scrubbed_dict = scrub_secrets(
+        {
+            "my_api_key_value": "secret-api",
+            "db_password_hash": "hashval",
+            "safe_field": "ok",
+        }
+    )
+    assert scrubbed_dict == {
+        "my_api_key_value": "[REDACTED]",
+        "db_password_hash": "[REDACTED]",
+        "safe_field": "ok",
+    }
+
+    # Quoted KV values, idempotent [REDACTED], and user-only URI
+    assert (
+        scrub_secrets("password=\"my secret\" token='xyz'")
+        == "password=[REDACTED] token=[REDACTED]"
+    )
+    assert scrub_secrets("password=[REDACTED] Basic [REDACTED]") == (
+        "password=[REDACTED] Basic [REDACTED]"
+    )
+    uri_scrubbed = scrub_secrets("https://mysecret@example.com/path")
+    assert "mysecret" not in uri_scrubbed
+    assert "***:***@" in uri_scrubbed
+
+    # Basic auth heuristics: short/plain English preserved, padded or user:pass base64 redacted
+    assert scrub_secrets("Basic setup guide") == "Basic setup guide"
+    assert scrub_secrets("Basic YWI=") == "Basic [REDACTED]"
+    user_pass_b64 = base64.b64encode(b"alice:wonder").decode("ascii").rstrip("=")
+    assert scrub_secrets(f"Basic {user_pass_b64}") == "Basic [REDACTED]"
+    assert scrub_secrets(f"Authorization: Basic {user_pass_b64}") == "Authorization: [REDACTED]"
+
+    # StructuredLogger with non-JSON-native msg object (e.g. RuntimeError)
+    buf = io.StringIO()
+    logger = StructuredLogger("obs-svc", stream=buf, rate_limit_sec=0.0)
+    assert logger.error(RuntimeError("password=secret123"))  # type: ignore[arg-type]
+    parsed = json.loads(buf.getvalue().splitlines()[0])
+    assert "secret123" not in parsed["msg"]
+    assert "password=[REDACTED]" in parsed["msg"]
+
+
 def test_structured_logger_positional_args_rate_limit_and_threads() -> None:
     now = [100.0]
 

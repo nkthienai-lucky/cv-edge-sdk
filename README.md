@@ -2,7 +2,7 @@
 
 **Shared Thin Edge Computer Vision SDK (Python Core + Optional Rust PyO3 Acceleration) cho hệ sinh thái `AI-Engineer-CV`**
 
-> **Trạng thái:** **`M0 Complete + M1 Spec Ready`** (Phase 0 Architecture Alignment — đã hoàn thành tài liệu nền, 4 ADRs & đặc tả M1 có kiểm toán đối kháng)  
+> **Trạng thái:** **`M1 Complete + M3 SDK Prep Ready`** (đã hoàn tất M1 Core SDK + Rust `cv_edge_sdk_rs` và hoàn thiện phần tương thích P1/M3 + parity tại `0254a15`; còn bước retrofit P2/P1)  
 > Thư viện dùng chung cho [**Project 1 (`edge-mtmc-tracker`)**](https://github.com/nkthienai-lucky/edge-mtmc-tracker) và [**Project 2 (`smart-traffic-vn`)**](https://github.com/nkthienai-lucky/smart-traffic-vn), đồng thời làm nền tảng cho **Project 3 (`open-vocab-video-analytics`)** và **Project 4 (`bev-3d-perception`)** trong [`AI-Engineer-CV-Roadmap`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap).
 
 ---
@@ -44,7 +44,7 @@ flowchart LR
 
 ---
 
-## Cấu hình Extras & Cài đặt (Dự kiến từ `M1`)
+## Cấu hình Extras & Cài đặt
 
 | Thành phần / Profile | Cách cài đặt | Mục đích |
 |---|---|---|

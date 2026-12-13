@@ -156,6 +156,32 @@ def test_vector_gallery_rust_python_parity_and_lru() -> None:
     assert py_gal.delete_by_uids(["u80", "u81"]) == rs_gal.delete_by_uids(["u80", "u81"])
     assert len(py_gal) == len(rs_gal)
 
+    # allowed_camera_ids filtering and clear() parity
+    py_cam_hits = py_gal.search(
+        q,
+        top_k=10,
+        allowed_camera_ids=["cam1", "cam2"],
+        min_sim=-1.0,
+    )
+    rs_cam_hits = rs_gal.search(
+        q,
+        top_k=10,
+        allowed_camera_ids=["cam1", "cam2"],
+        min_sim=-1.0,
+    )
+    assert [h.uid for h in py_cam_hits] == [h.uid for h in rs_cam_hits]
+    assert all(h.camera_id in {"cam1", "cam2"} for h in rs_cam_hits)
+    assert py_gal.search(q, top_k=5, allowed_camera_ids=[]) == []
+    assert rs_gal.search(q, top_k=5, allowed_camera_ids=[]) == []
+
+    py_gal.clear()
+    rs_gal.clear()
+    assert len(py_gal) == len(rs_gal) == 0
+    assert py_gal.search(q, top_k=5, min_sim=-1.0) == []
+    assert rs_gal.search(q, top_k=5, min_sim=-1.0) == []
+    assert py_gal.lookup_exact_key("KEY-24") == []
+    assert rs_gal.lookup_exact_key("KEY-24") == []
+
 
 def test_rust_backends_strict_input_guards() -> None:
     rs_trk = UnifiedTracker(UnifiedTrackerConfig(), backend="rust")
@@ -235,3 +261,122 @@ def test_parity_class_voting_tie_allocate_on_confirm_and_exact_key_overwrite() -
         g.upsert("u3", "g3", "c1", "car", 30, 40, [0.0, 0.0, 1.0, 0.0], exact_key="K3")
         assert g.lookup_exact_key("NEW-KEY") == []
         assert len(g.lookup_exact_key("K3")) == 1
+
+
+def test_p1_cmc_preset_full_feature_rust_python_parity() -> None:
+    cfg = UnifiedTrackerConfig.p1_cmc_preset(lost_track_buffer_frames=4, size_ratio_max=2.2)
+    py_trk = PythonUnifiedTracker(cfg)
+    rs_trk = UnifiedTracker(cfg, backend="rust")
+    assert rs_trk.backend_name == "rust"
+
+    warp = np.array([[0.998, -0.01, 1.2], [0.01, 0.998, -0.6]], dtype=np.float64)
+
+    # Sequence covering:
+    # - multi-class per_class_order (class 2 & class 5)
+    # - tentative confirm (frames 0..1) and tentative drop (frame 0 only at (700, 700))
+    # - overlapping same-class & cross-class occlusion (frame 2..3)
+    # - Stage 4 low-conf match while active (frame 4, conf=0.25) vs lost (frame 6, conf=0.25)
+    # - size-ratio rejection (frame 5 huge jump box for class 2)
+    # - track expiration -> mid-stream pop_closed_tracks() (frames 6..12)
+    frames: list[tuple[int, int, list[RawDetection]]] = [
+        (
+            0,
+            0,
+            [
+                RawDetection((100.0, 100.0, 160.0, 160.0), 0.85, 2),
+                RawDetection((110.0, 105.0, 170.0, 165.0), 0.80, 5),
+                RawDetection((700.0, 400.0, 750.0, 450.0), 0.60, 2),
+            ],
+        ),
+        (
+            1,
+            40,
+            [
+                RawDetection((104.0, 101.0, 164.0, 161.0), 0.88, 2),
+                RawDetection((114.0, 106.0, 174.0, 166.0), 0.82, 5),
+            ],
+        ),
+        (
+            2,
+            80,
+            [
+                RawDetection((108.0, 102.0, 168.0, 162.0), 0.90, 2),
+                RawDetection((112.0, 104.0, 172.0, 164.0), 0.84, 5),
+                RawDetection((300.0, 200.0, 360.0, 260.0), 0.86, 2),
+            ],
+        ),
+        (
+            3,
+            120,
+            [
+                RawDetection((112.0, 103.0, 172.0, 163.0), 0.88, 2),
+                RawDetection((304.0, 202.0, 364.0, 262.0), 0.86, 2),
+            ],
+        ),
+        (
+            4,
+            160,
+            [
+                # Low-conf detection keeps active class 2 track alive via Stage 4
+                RawDetection((116.0, 104.0, 176.0, 164.0), 0.25, 2),
+                RawDetection((308.0, 204.0, 368.0, 264.0), 0.87, 2),
+            ],
+        ),
+        (
+            5,
+            200,
+            [
+                # Huge size jump (3.5x width/height) rejected by size_ratio_max=2.2 (wh mode)
+                RawDetection((60.0, 50.0, 270.0, 260.0), 0.90, 2),
+                RawDetection((312.0, 206.0, 372.0, 266.0), 0.88, 2),
+            ],
+        ),
+        (
+            6,
+            240,
+            [
+                # Low-conf det when track 1 is lost must NOT match (stage4_low_include_lost=False)
+                RawDetection((120.0, 106.0, 180.0, 166.0), 0.25, 2),
+                RawDetection((316.0, 208.0, 376.0, 268.0), 0.89, 2),
+            ],
+        ),
+        (7, 280, [RawDetection((320.0, 210.0, 380.0, 270.0), 0.89, 2)]),
+        (8, 320, [RawDetection((324.0, 212.0, 384.0, 272.0), 0.89, 2)]),
+        (9, 360, [RawDetection((328.0, 214.0, 388.0, 274.0), 0.89, 2)]),
+        (10, 400, [RawDetection((332.0, 216.0, 392.0, 276.0), 0.89, 2)]),
+    ]
+
+    max_abs_diff = 0.0
+    popped_py = []
+    popped_rs = []
+
+    for f, ts, dets in frames:
+        py_out = py_trk.update(dets, f, ts, frame_wh=(1280, 720), affine_warp=warp)
+        rs_out = rs_trk.update(dets, f, ts, frame_wh=(1280, 720), affine_warp=warp)
+
+        assert [o.track_id for o in py_out] == [o.track_id for o in rs_out]
+        assert [o.class_id for o in py_out] == [o.class_id for o in rs_out]
+        for po, ro in zip(py_out, rs_out, strict=True):
+            diff = max(abs(a - b) for a, b in zip(po.xyxy, ro.xyxy, strict=True))
+            max_abs_diff = max(max_abs_diff, diff)
+            assert po.hits == ro.hits
+            assert po.time_since_update == ro.time_since_update
+            assert po.is_occluded == ro.is_occluded
+
+        assert py_trk.alive_track_count == rs_trk.alive_track_count
+        assert py_trk.pending_track_count == rs_trk.pending_track_count
+
+        cp = py_trk.pop_closed_tracks()
+        cr = rs_trk.pop_closed_tracks()
+        assert cp == cr
+        popped_py.extend(cp)
+        popped_rs.extend(cr)
+
+    assert len(popped_py) >= 1
+    assert max_abs_diff <= 1e-9
+
+    flushed_py = py_trk.flush_closed()
+    flushed_rs = rs_trk.flush_closed()
+    assert flushed_py == flushed_rs
+    assert len(flushed_rs) >= 1
+    assert all(rec.total_frames >= 1 for rec in flushed_rs)

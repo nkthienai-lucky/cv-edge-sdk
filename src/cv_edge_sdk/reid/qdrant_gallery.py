@@ -154,6 +154,7 @@ class QdrantVectorGallery:
         top_k: int = 10,
         class_label: str | None = None,
         allowed_classes: Sequence[str] | None = None,
+        allowed_camera_ids: Sequence[str] | None = None,
         exclude_camera_id: str | None = None,
         exclude_uids: Sequence[str] | None = None,
         min_t_ms: int | None = None,
@@ -165,6 +166,8 @@ class QdrantVectorGallery:
             query_emb, self._dim, name="query_emb", registry=self._registry
         )
         if top_k <= 0:
+            return []
+        if allowed_camera_ids is not None and len(allowed_camera_ids) == 0:
             return []
 
         models = self._models
@@ -178,6 +181,12 @@ class QdrantVectorGallery:
             must.append(
                 models.FieldCondition(
                     key="class_label", match=models.MatchAny(any=list(allowed_classes))
+                )
+            )
+        if allowed_camera_ids is not None:
+            must.append(
+                models.FieldCondition(
+                    key="camera_id", match=models.MatchAny(any=list(allowed_camera_ids))
                 )
             )
         if exclude_camera_id is not None:
@@ -239,6 +248,7 @@ class QdrantVectorGallery:
                 top_k=top_k,
                 class_label=class_label,
                 allowed_classes=allowed_classes,
+                allowed_camera_ids=allowed_camera_ids,
                 exclude_camera_id=exclude_camera_id,
                 exclude_uids=exclude_uids,
                 min_t_ms=min_t_ms,
@@ -316,3 +326,19 @@ class QdrantVectorGallery:
                     registry=self._registry,
                 ) from exc
         return count
+
+    def clear(self) -> None:
+        self._shadow.clear()
+        models = self._models
+        try:
+            self._client.delete(
+                collection_name=self._collection_name,
+                points_selector=models.FilterSelector(filter=models.Filter()),
+            )
+        except Exception as exc:
+            if not self._use_shadow_fallback:
+                raise AppError(
+                    "CV_MTMC_002",
+                    f"Qdrant clear failed: {exc}",
+                    registry=self._registry,
+                ) from exc

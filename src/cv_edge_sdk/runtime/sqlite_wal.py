@@ -23,6 +23,7 @@ class SQLiteWalConnection:
         busy_timeout_ms: int = 5000,
         synchronous: str = "NORMAL",
         foreign_keys: bool = False,
+        row_factory: Any = None,
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._raw_path = str(db_path)
@@ -41,6 +42,8 @@ class SQLiteWalConnection:
                 isolation_level=None,
                 check_same_thread=False,
             )
+            if row_factory is not None:
+                self._conn.row_factory = row_factory
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute(f"PRAGMA synchronous={synchronous}")
@@ -52,6 +55,16 @@ class SQLiteWalConnection:
                 f"Failed to initialize SQLite connection ({self._raw_path}): {exc}",
                 registry=self._registry,
             ) from exc
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Return underlying sqlite3 Connection."""
+        return self._conn
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Return synchronization RLock."""
+        return self._lock
 
     def _ensure_open(self) -> sqlite3.Connection:
         if self._closed:

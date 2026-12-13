@@ -17,6 +17,9 @@ from cv_edge_sdk.reid.quality_gate import (
     KeyframeCandidate,
     LazyQualityGate,
     LazyQualityGateConfig,
+    compute_crop_sharpness,
+    compute_pairwise_max_iou,
+    point_in_polygon,
 )
 from cv_edge_sdk.reid.topology import (
     CameraCalib,
@@ -44,6 +47,9 @@ __all__ = [
     "VectorGalleryProtocol",
     "WeightedQualityPooler",
     "ZoneTransitionEdge",
+    "compute_crop_sharpness",
+    "compute_pairwise_max_iou",
     "part_aware_cosine_sim",
+    "point_in_polygon",
     "validate_and_normalize_embedding",
 ]

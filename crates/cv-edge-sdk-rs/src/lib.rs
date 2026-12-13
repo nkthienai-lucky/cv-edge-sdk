@@ -78,6 +78,18 @@ fn dict_get_f64(d: &Bound<'_, PyDict>, key: &str, default: f64) -> PyResult<f64>
     }
 }
 
+fn dict_get_opt_f64(
+    d: &Bound<'_, PyDict>,
+    key: &str,
+    default: Option<f64>,
+) -> PyResult<Option<f64>> {
+    match d.get_item(key)? {
+        Some(v) if v.is_none() => Ok(None),
+        Some(v) => Ok(Some(extract_strict_f64(&v, key)?)),
+        None => Ok(default),
+    }
+}
+
 fn dict_get_usize(d: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => {
@@ -99,6 +111,10 @@ fn dict_get_bool(d: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<bo
 
 fn parse_kalman_config(d: &Bound<'_, PyDict>) -> PyResult<KalmanConfig> {
     let def = KalmanConfig::default();
+    let nsa_inv_conf_var = match d.get_item("nsa_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "inv_conf_var",
+        _ => def.nsa_inv_conf_var,
+    };
     Ok(KalmanConfig {
         sigma_p: dict_get_f64(d, "sigma_p", def.sigma_p)?,
         sigma_s: dict_get_f64(d, "sigma_s", def.sigma_s)?,
@@ -114,6 +130,10 @@ fn parse_kalman_config(d: &Bound<'_, PyDict>) -> PyResult<KalmanConfig> {
             "coasting_velocity_damping",
             def.coasting_velocity_damping,
         )?,
+        nsa_inv_conf_var,
+        damp_pos_velocity: dict_get_bool(d, "damp_pos_velocity", def.damp_pos_velocity)?,
+        min_box_size: dict_get_f64(d, "min_box_size", def.min_box_size)?,
+        init_pos_uses_qp: dict_get_bool(d, "init_pos_uses_qp", def.init_pos_uses_qp)?,
     })
 }
 
@@ -123,13 +143,16 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         Some(k) if !k.is_none() => parse_kalman_config(k.cast::<PyDict>()?)?,
         _ => def.kalman,
     };
-    let buffer_seconds: Option<f64> = match d.get_item("buffer_seconds")? {
-        Some(v) if !v.is_none() => Some(extract_strict_f64(&v, "buffer_seconds")?),
-        _ => None,
-    };
-    let size_ratio_max: Option<f64> = match d.get_item("size_ratio_max")? {
-        Some(v) if !v.is_none() => Some(extract_strict_f64(&v, "size_ratio_max")?),
-        _ => None,
+    let buffer_seconds = dict_get_opt_f64(d, "buffer_seconds", def.buffer_seconds)?;
+    let size_ratio_max = dict_get_opt_f64(d, "size_ratio_max", def.size_ratio_max)?;
+    let instant_confirm_conf =
+        dict_get_opt_f64(d, "instant_confirm_conf", def.instant_confirm_conf)?;
+    let fast_confirm_conf = dict_get_opt_f64(d, "fast_confirm_conf", def.fast_confirm_conf)?;
+    let min_biou_low = dict_get_opt_f64(d, "min_biou_low", def.min_biou_low)?;
+    let tentative_beta = dict_get_opt_f64(d, "tentative_beta", def.tentative_beta)?;
+    let size_ratio_wh = match d.get_item("size_ratio_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "wh",
+        _ => def.size_ratio_wh,
     };
     let class_compat_groups: Option<HashMap<i64, i64>> = match d.get_item("class_compat_groups")? {
         Some(v) if !v.is_none() => Some(v.extract()?),
@@ -149,8 +172,8 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
             "min_consecutive_frames",
             def.min_consecutive_frames,
         )?,
-        instant_confirm_conf: dict_get_f64(d, "instant_confirm_conf", def.instant_confirm_conf)?,
-        fast_confirm_conf: dict_get_f64(d, "fast_confirm_conf", def.fast_confirm_conf)?,
+        instant_confirm_conf,
+        fast_confirm_conf,
         tentative_max_miss: dict_get_usize(d, "tentative_max_miss", def.tentative_max_miss)?,
         tentative_iou_threshold: dict_get_f64(
             d,
@@ -222,6 +245,32 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         cross_class_min_biou: dict_get_f64(d, "cross_class_min_biou", def.cross_class_min_biou)?,
         class_compat_groups,
         size_ratio_max,
+        size_ratio_wh,
+        require_positive_biou: dict_get_bool(
+            d,
+            "require_positive_biou",
+            def.require_positive_biou,
+        )?,
+        cmc_after_predict: dict_get_bool(d, "cmc_after_predict", def.cmc_after_predict)?,
+        stage4_low_include_lost: dict_get_bool(
+            d,
+            "stage4_low_include_lost",
+            def.stage4_low_include_lost,
+        )?,
+        min_biou_low,
+        tentative_beta,
+        occlusion_strict_gt: dict_get_bool(d, "occlusion_strict_gt", def.occlusion_strict_gt)?,
+        closed_track_confirmed_stats: dict_get_bool(
+            d,
+            "closed_track_confirmed_stats",
+            def.closed_track_confirmed_stats,
+        )?,
+        min_lost_buffer_frames: dict_get_usize(
+            d,
+            "min_lost_buffer_frames",
+            def.min_lost_buffer_frames,
+        )?,
+        per_class_order: dict_get_bool(d, "per_class_order", def.per_class_order)?,
         spawn_overlap_iou_max: dict_get_f64(
             d,
             "spawn_overlap_iou_max",
@@ -294,6 +343,16 @@ impl PyRustUnifiedTracker {
 
     fn reset(&mut self) {
         self.inner.reset();
+    }
+
+    #[getter]
+    fn alive_track_count(&self) -> usize {
+        self.inner.alive_track_count()
+    }
+
+    #[getter]
+    fn pending_track_count(&self) -> usize {
+        self.inner.pending_track_count()
     }
 
     #[pyo3(signature = (detections, frame_idx, ts_ms, frame_wh=None, affine_warp=None))]
@@ -504,7 +563,7 @@ impl PyRustVectorGallery {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (query_emb, top_k=10, class_label=None, allowed_classes=None, exclude_camera_id=None, exclude_uids=None, min_t_ms=None, max_t_ms=None, min_sim=0.0, part_vis_q=(1.0, 1.0)))]
+    #[pyo3(signature = (query_emb, top_k=10, class_label=None, allowed_classes=None, exclude_camera_id=None, exclude_uids=None, min_t_ms=None, max_t_ms=None, min_sim=0.0, part_vis_q=(1.0, 1.0), allowed_camera_ids=None))]
     fn search(
         &self,
         query_emb: &Bound<'_, PyAny>,
@@ -517,6 +576,7 @@ impl PyRustVectorGallery {
         max_t_ms: Option<i64>,
         min_sim: f64,
         part_vis_q: (f64, f64),
+        allowed_camera_ids: Option<Vec<String>>,
     ) -> PyResult<Vec<SearchHitTuple>> {
         let q_vec = parse_float_vec(query_emb, "CV_MTMC_001: query_emb")?;
         let hits = self
@@ -532,6 +592,7 @@ impl PyRustVectorGallery {
                 max_t_ms,
                 min_sim,
                 part_vis_q,
+                allowed_camera_ids.as_deref(),
             )
             .map_err(PyValueError::new_err)?;
         Ok(hits
@@ -562,6 +623,10 @@ impl PyRustVectorGallery {
 
     fn evict_older_than(&mut self, cutoff_ms: i64) -> usize {
         self.inner.evict_older_than(cutoff_ms)
+    }
+
+    fn clear(&mut self) {
+        self.inner.clear();
     }
 }
 

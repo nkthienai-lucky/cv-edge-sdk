@@ -288,6 +288,7 @@ impl RustVectorGallery {
         max_t_ms: Option<i64>,
         min_sim: f64,
         part_vis_q: (f64, f64),
+        allowed_camera_ids: Option<&[String]>,
     ) -> Result<Vec<GalleryHitRecord>, String> {
         let q_norm = validate_and_normalize(&query_emb, self.dim, "query_emb")?;
         if top_k == 0 || self.entries.is_empty() {
@@ -296,6 +297,8 @@ impl RustVectorGallery {
 
         let allowed_set: Option<BTreeSet<&str>> =
             allowed_classes.map(|xs| xs.iter().map(|s| s.as_str()).collect());
+        let allowed_cam_set: Option<BTreeSet<&str>> =
+            allowed_camera_ids.map(|xs| xs.iter().map(|s| s.as_str()).collect());
         let excluded_uid_set: BTreeSet<&str> = exclude_uids
             .map(|xs| xs.iter().map(|s| s.as_str()).collect())
             .unwrap_or_default();
@@ -304,6 +307,11 @@ impl RustVectorGallery {
         for entry in self.entries.values() {
             if excluded_uid_set.contains(entry.uid.as_str()) {
                 continue;
+            }
+            if let Some(ref allowed_cams) = allowed_cam_set {
+                if !allowed_cams.contains(entry.camera_id.as_str()) {
+                    continue;
+                }
             }
             if let Some(ex_cam) = exclude_camera_id {
                 if entry.camera_id == ex_cam {
@@ -397,6 +405,12 @@ impl RustVectorGallery {
             self.remove_entry(uid);
         }
         victims.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru_order.clear();
+        self.exact_index.clear();
     }
 }
 

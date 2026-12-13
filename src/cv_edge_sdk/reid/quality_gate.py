@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-import cv2
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -65,20 +64,71 @@ def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float,
     return inter / union if union > 1e-9 else 0.0
 
 
-def _point_in_poly(pt: tuple[float, float], poly: Sequence[tuple[float, float]]) -> bool:
+def _point_on_segment(
+    px: float,
+    py: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    eps: float = 1e-9,
+) -> bool:
+    cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1)
+    if abs(cross) > eps * max(1.0, abs(x2 - x1) + abs(y2 - y1)):
+        return False
+    dot = (px - x1) * (px - x2) + (py - y1) * (py - y2)
+    return dot <= eps
+
+
+def point_in_polygon(pt: tuple[float, float], poly: Sequence[tuple[float, float]]) -> bool:
+    """Ray-casting point-in-polygon check inclusive of polygon boundary."""
     if len(poly) < 3:
         return False
     x, y = pt
     inside = False
     n = len(poly)
-    j = n - 1
     for i in range(n):
         xi, yi = poly[i]
-        xj, yj = poly[j]
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-12) + xi):
-            inside = not inside
-        j = i
+        xj, yj = poly[(i + 1) % n]
+        if _point_on_segment(x, y, xi, yi, xj, yj):
+            return True
+        if (yi > y) != (yj > y):
+            x_intersect = xi + (y - yi) * (xj - xi) / (yj - yi)
+            if x <= x_intersect:
+                inside = not inside
     return inside
+
+
+def _point_in_poly(pt: tuple[float, float], poly: Sequence[tuple[float, float]]) -> bool:
+    return point_in_polygon(pt, poly)
+
+
+def compute_pairwise_max_iou(boxes_xywh: np.ndarray) -> np.ndarray:
+    """Compute max_{j != i} pairwise IoU for (N, 4) XYWH boxes."""
+    n = boxes_xywh.shape[0]
+    if n <= 1:
+        return np.zeros(n, dtype=np.float64)
+
+    x1 = boxes_xywh[:, 0]
+    y1 = boxes_xywh[:, 1]
+    w = np.maximum(boxes_xywh[:, 2], 0.0)
+    h = np.maximum(boxes_xywh[:, 3], 0.0)
+    x2 = x1 + w
+    y2 = y1 + h
+    areas = w * h
+
+    inter_w = np.maximum(
+        np.minimum(x2[:, None], x2[None, :]) - np.maximum(x1[:, None], x1[None, :]), 0.0
+    )
+    inter_h = np.maximum(
+        np.minimum(y2[:, None], y2[None, :]) - np.maximum(y1[:, None], y1[None, :]), 0.0
+    )
+    inter = inter_w * inter_h
+    union = areas[:, None] + areas[None, :] - inter
+    iou_mat = np.zeros_like(union, dtype=np.float64)
+    np.divide(inter, union, out=iou_mat, where=union > 1e-12)
+    np.fill_diagonal(iou_mat, 0.0)
+    return np.asarray(iou_mat.max(axis=1), dtype=np.float64)
 
 
 def _estimate_part_vis(
@@ -106,6 +156,36 @@ def _estimate_part_vis(
     return (max(0.0, min(1.0, 1.0 - max_top_occ)), max(0.0, min(1.0, 1.0 - max_bot_occ)))
 
 
+def compute_crop_sharpness(
+    frame_bgr: np.ndarray,
+    box_xyxy: tuple[float, float, float, float],
+    *,
+    sharpness_ref: float | None = None,
+) -> float:
+    """Lazily import cv2 and return raw or normalized Laplacian variance sharpness."""
+    import math
+
+    import cv2
+
+    if frame_bgr.ndim < 2:
+        raise ValueError(f"frame_bgr must have at least 2 dimensions, got {frame_bgr.ndim}")
+    fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    x1 = max(0, min(fw, math.floor(box_xyxy[0])))
+    y1 = max(0, min(fh, math.floor(box_xyxy[1])))
+    x2 = max(0, min(fw, math.ceil(box_xyxy[2])))
+    y2 = max(0, min(fh, math.ceil(box_xyxy[3])))
+    if (x2 - x1) < 2 or (y2 - y1) < 2:
+        return 0.0
+    crop = frame_bgr[y1:y2, x1:x2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if not math.isfinite(var) or var <= 0.0:
+        return 0.0
+    if sharpness_ref is not None:
+        return min(1.0, var / float(sharpness_ref))
+    return var
+
+
 def _crop_sharpness(frame_bgr: np.ndarray, box: tuple[float, float, float, float]) -> float:
     fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
     x1 = max(0, min(fw, int(round(box[0]))))
@@ -114,9 +194,7 @@ def _crop_sharpness(frame_bgr: np.ndarray, box: tuple[float, float, float, float
     y2 = max(0, min(fh, int(round(box[3]))))
     if (x2 - x1) < 4 or (y2 - y1) < 4:
         return 0.0
-    crop = frame_bgr[y1:y2, x1:x2]
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    return compute_crop_sharpness(frame_bgr, (float(x1), float(y1), float(x2), float(y2)))
 
 
 class LazyQualityGate:

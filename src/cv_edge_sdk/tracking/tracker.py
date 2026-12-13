@@ -43,8 +43,8 @@ class UnifiedTrackerConfig(BaseModel):
     conf_low: float = Field(default=0.15, ge=0.0, le=1.0)
     activation_thres: float = Field(default=0.45, ge=0.0, le=1.0)
     min_consecutive_frames: int = Field(default=2, ge=1)
-    instant_confirm_conf: float = Field(default=0.75, ge=0.0, le=1.0)
-    fast_confirm_conf: float = Field(default=0.70, ge=0.0, le=1.0)
+    instant_confirm_conf: float | None = Field(default=0.75, ge=0.0, le=1.0)
+    fast_confirm_conf: float | None = Field(default=0.70, ge=0.0, le=1.0)
     tentative_max_miss: int = Field(default=2, ge=0)
     tentative_iou_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
     stage3_max_tsu: int = Field(default=12, ge=0)
@@ -88,6 +88,16 @@ class UnifiedTrackerConfig(BaseModel):
     cross_class_min_biou: float = Field(default=0.45, ge=0.0, le=1.0)
     class_compat_groups: dict[int, int] | None = None
     size_ratio_max: float | None = Field(default=None, gt=1.0)
+    size_ratio_mode: Literal["area", "wh"] = "area"
+    require_positive_biou: bool = False
+    cmc_after_predict: bool = False
+    stage4_low_include_lost: bool = True
+    min_biou_low: float | None = Field(default=None, ge=0.0, le=1.0)
+    tentative_beta: float | None = Field(default=None, ge=0.0)
+    occlusion_strict_gt: bool = False
+    closed_track_confirmed_stats: bool = False
+    min_lost_buffer_frames: int = Field(default=0, ge=0)
+    per_class_order: bool = False
     spawn_overlap_iou_max: float = Field(default=0.65, ge=0.0, le=1.0)
     dup_track_iou_thres: float = Field(default=0.70, ge=0.0, le=1.0)
     dup_track_nested_iou: float = Field(default=0.45, ge=0.0, le=1.0)
@@ -95,17 +105,42 @@ class UnifiedTrackerConfig(BaseModel):
 
     @property
     def effective_lost_buffer(self) -> int:
-        if self.buffer_seconds is not None:
-            return max(0, int(round(self.buffer_seconds * self.frame_rate)))
-        return self.lost_track_buffer_frames
+        base = (
+            int(round(self.buffer_seconds * self.frame_rate))
+            if self.buffer_seconds is not None
+            else self.lost_track_buffer_frames
+        )
+        return max(self.min_lost_buffer_frames, base)
 
     @classmethod
     def p1_cmc_preset(cls, **overrides: Any) -> UnifiedTrackerConfig:
         """Preset matching P1 (`edge-mtmc-tracker`) CMC + C-BIoU + NSA behavior."""
         defaults: dict[str, Any] = {
+            "high_conf": 0.45,
+            "conf_low": 0.15,
+            "activation_thres": 0.50,
+            "min_consecutive_frames": 2,
+            "instant_confirm_conf": None,
+            "fast_confirm_conf": None,
+            "tentative_max_miss": 0,
+            "tentative_iou_threshold": 0.20,
+            "beta_1": 0.25,
+            "b_base": 0.425,
+            "min_biou_s1": 0.25,
+            "min_biou_s2": 0.15,
+            "min_biou_low": 0.10,
+            "tentative_beta": 0.25,
+            "occlusion_iou_threshold": 0.50,
+            "kalman": KalmanConfig(
+                nsa_mode="inv_conf_var",
+                damp_pos_velocity=False,
+                min_box_size=1.0,
+                init_pos_uses_qp=True,
+            ),
             "allocate_id_on_confirm": True,
             "enable_stage3_ext": False,
-            "enable_stage4_low": False,
+            "enable_stage4_low": True,
+            "stage4_low_include_lost": False,
             "enable_class_voting": False,
             "enable_dup_suppression": False,
             "enable_spawn_guard": False,
@@ -116,6 +151,13 @@ class UnifiedTrackerConfig(BaseModel):
             "direction_gate_enabled": False,
             "cross_class_matching": False,
             "ocm_weight": 0.0,
+            "size_ratio_mode": "wh",
+            "require_positive_biou": True,
+            "cmc_after_predict": True,
+            "occlusion_strict_gt": True,
+            "closed_track_confirmed_stats": True,
+            "min_lost_buffer_frames": 1,
+            "per_class_order": True,
         }
         defaults.update(overrides)
         return cls(**defaults)
@@ -160,6 +202,7 @@ class _Tracklet:
     last_obs_xyxy: tuple[float, float, float, float]
     last_obs_frame: int
     class_votes: dict[int, float] = field(default_factory=dict)
+    confirmed_frames: int = 0
 
 
 def _perspective_scale(yc: float, cfg: UnifiedTrackerConfig) -> float:
@@ -236,19 +279,28 @@ class PythonUnifiedTracker:
         self._next_internal_id += 1
         return iid
 
-    def _apply_cmc_and_predict(
-        self,
-        affine_warp: np.ndarray | None,
-        *,
-        increment_tsu: bool,
-    ) -> None:
-        cfg = self.config
-        if affine_warp is not None:
-            for trk in self._tracks:
-                mean_w, cov_w = warp_kalman_state(trk.state.mean, trk.state.cov, affine_warp)
-                trk.state = KalmanState(mean=mean_w, cov=cov_w)
-                trk.xyxy = state_to_xyxy(mean_w)
+    @property
+    def alive_track_count(self) -> int:
+        return sum(1 for trk in self._tracks if trk.confirmed)
 
+    @property
+    def pending_track_count(self) -> int:
+        return sum(1 for trk in self._tracks if not trk.confirmed)
+
+    def _warp_all(self, affine_warp: np.ndarray | None) -> None:
+        if affine_warp is None:
+            return
+        min_box = self.config.kalman.min_box_size
+        for trk in self._tracks:
+            mean_w, cov_w = warp_kalman_state(
+                trk.state.mean, trk.state.cov, affine_warp, min_box_size=min_box
+            )
+            trk.state = KalmanState(mean=mean_w, cov=cov_w)
+            trk.xyxy = state_to_xyxy(mean_w, min_box_size=min_box)
+
+    def _predict_all(self, *, increment_tsu: bool) -> None:
+        cfg = self.config
+        min_box = cfg.kalman.min_box_size
         for trk in self._tracks:
             trk.age_frames += 1
             if increment_tsu:
@@ -260,7 +312,20 @@ class PythonUnifiedTracker:
                     update={"coasting_velocity_damping": cfg.lost_vel_damping}
                 )
             trk.state = predict_kalman(trk.state, pred_cfg, is_lost=is_lost)
-            trk.xyxy = state_to_xyxy(trk.state.mean)
+            trk.xyxy = state_to_xyxy(trk.state.mean, min_box_size=min_box)
+
+    def _apply_cmc_and_predict(
+        self,
+        affine_warp: np.ndarray | None,
+        *,
+        increment_tsu: bool,
+    ) -> None:
+        if self.config.cmc_after_predict:
+            self._predict_all(increment_tsu=increment_tsu)
+            self._warp_all(affine_warp)
+        else:
+            self._warp_all(affine_warp)
+            self._predict_all(increment_tsu=increment_tsu)
 
     def _match_stage(
         self,
@@ -308,15 +373,27 @@ class PythonUnifiedTracker:
                     else max(min_biou, cfg.cross_class_min_biou)
                 )
                 sim = float(biou[r, c])
+                if cfg.require_positive_biou and sim <= 0.0:
+                    continue
                 if sim < req_biou:
                     continue
 
                 dx1, dy1, dx2, dy2 = det.xyxy
-                d_area = max(1e-3, dx2 - dx1) * max(1e-3, dy2 - dy1)
                 if cfg.size_ratio_max is not None:
-                    ratio = max(t_area, d_area) / min(t_area, d_area)
-                    if ratio > cfg.size_ratio_max:
-                        continue
+                    if cfg.size_ratio_mode == "wh":
+                        tw_s = max(1e-6, tx2 - tx1)
+                        th_s = max(1e-6, ty2 - ty1)
+                        dw_s = max(1e-6, dx2 - dx1)
+                        dh_s = max(1e-6, dy2 - dy1)
+                        w_ratio = max(tw_s / dw_s, dw_s / tw_s)
+                        h_ratio = max(th_s / dh_s, dh_s / th_s)
+                        if w_ratio > cfg.size_ratio_max or h_ratio > cfg.size_ratio_max:
+                            continue
+                    else:
+                        d_area = max(1e-3, dx2 - dx1) * max(1e-3, dy2 - dy1)
+                        ratio = max(t_area, d_area) / min(t_area, d_area)
+                        if ratio > cfg.size_ratio_max:
+                            continue
 
                 dxc = 0.5 * (dx1 + dx2)
                 dyc = 0.5 * (dy1 + dy2)
@@ -368,17 +445,19 @@ class PythonUnifiedTracker:
                 )
                 trk.state = update_kalman(trk.state, interp, det.conf * 0.5, cfg.kalman)
 
-        trk.state = update_kalman(trk.state, det.xyxy, det.conf, cfg.kalman)
-        trk.xyxy = state_to_xyxy(trk.state.mean)
-        trk.conf = det.conf
+        conf_val = (
+            min(1.0, max(0.0, det.conf)) if cfg.kalman.nsa_mode == "inv_conf_var" else det.conf
+        )
+        trk.state = update_kalman(trk.state, det.xyxy, conf_val, cfg.kalman)
+        trk.xyxy = state_to_xyxy(trk.state.mean, min_box_size=cfg.kalman.min_box_size)
+        trk.conf = conf_val
         trk.hits += 1
         trk.time_since_update = 0
-        trk.last_ts_ms = ts_ms
         trk.last_obs_xyxy = det.xyxy
         trk.last_obs_frame = frame_idx
 
         if cfg.enable_class_voting:
-            trk.class_votes[det.class_id] = trk.class_votes.get(det.class_id, 0.0) + det.conf
+            trk.class_votes[det.class_id] = trk.class_votes.get(det.class_id, 0.0) + conf_val
             best_cls = max(
                 trk.class_votes.items(),
                 key=lambda item: (item[1], -item[0]),
@@ -387,12 +466,24 @@ class PythonUnifiedTracker:
         else:
             trk.class_id = det.class_id
 
-        if not trk.confirmed and (
-            trk.hits >= cfg.min_consecutive_frames or det.conf >= cfg.fast_confirm_conf
-        ):
+        fast_hit = cfg.fast_confirm_conf is not None and det.conf >= cfg.fast_confirm_conf
+        if not trk.confirmed and (trk.hits >= cfg.min_consecutive_frames or fast_hit):
             trk.confirmed = True
             if trk.track_id is None:
                 trk.track_id = self._allocate_id()
+            if cfg.closed_track_confirmed_stats:
+                trk.start_ts_ms = ts_ms
+                trk.last_ts_ms = ts_ms
+                trk.confirmed_frames = 1
+            else:
+                trk.last_ts_ms = ts_ms
+                trk.confirmed_frames += 1
+        else:
+            if trk.confirmed:
+                trk.confirmed_frames += 1
+            trk.last_ts_ms = (
+                max(trk.last_ts_ms, ts_ms) if cfg.closed_track_confirmed_stats else ts_ms
+            )
 
     def _suppress_duplicates(self) -> None:
         cfg = self.config
@@ -451,7 +542,11 @@ class PythonUnifiedTracker:
                             class_id=trk.class_id,
                             start_ts_ms=trk.start_ts_ms,
                             end_ts_ms=trk.last_ts_ms,
-                            total_frames=trk.age_frames,
+                            total_frames=(
+                                trk.confirmed_frames
+                                if cfg.closed_track_confirmed_stats
+                                else trk.age_frames
+                            ),
                         )
                     )
                 continue
@@ -485,9 +580,15 @@ class PythonUnifiedTracker:
             box = clipped_boxes[idx]
             occluded = False
             for j in range(len(active_confirmed)):
-                if j != idx and float(iou_mat[idx, j]) >= cfg.occlusion_iou_threshold:
-                    occluded = True
-                    break
+                if j != idx:
+                    val = float(iou_mat[idx, j])
+                    if (
+                        val > cfg.occlusion_iou_threshold
+                        if cfg.occlusion_strict_gt
+                        else val >= cfg.occlusion_iou_threshold
+                    ):
+                        occluded = True
+                        break
             foot_xy = (0.5 * (box[0] + box[2]), box[3])
             outputs.append(
                 TrackOutput(
@@ -502,8 +603,158 @@ class PythonUnifiedTracker:
                     is_occluded=occluded,
                 )
             )
-        outputs.sort(key=lambda o: o.track_id)
+        if not (cfg.per_class_order and not cfg.cross_class_matching):
+            outputs.sort(key=lambda o: o.track_id)
         return outputs
+
+    def _spawn_tracklet(self, det: RawDetection, frame_idx: int, ts_ms: int) -> _Tracklet:
+        cfg = self.config
+        confirmed = (
+            cfg.instant_confirm_conf is not None and det.conf >= cfg.instant_confirm_conf
+        ) or cfg.min_consecutive_frames <= 1
+        tid = self._allocate_id() if (confirmed or not cfg.allocate_id_on_confirm) else None
+        state = initiate_kalman(det.xyxy, cfg.kalman)
+        conf_val = (
+            min(1.0, max(0.0, det.conf)) if cfg.kalman.nsa_mode == "inv_conf_var" else det.conf
+        )
+        return _Tracklet(
+            internal_id=self._next_internal(),
+            track_id=tid,
+            state=state,
+            xyxy=state_to_xyxy(state.mean, min_box_size=cfg.kalman.min_box_size),
+            conf=conf_val,
+            class_id=det.class_id,
+            confirmed=confirmed,
+            hits=1,
+            age_frames=1,
+            time_since_update=0,
+            start_ts_ms=ts_ms,
+            last_ts_ms=ts_ms,
+            last_obs_xyxy=det.xyxy,
+            last_obs_frame=frame_idx,
+            class_votes={det.class_id: conf_val},
+            confirmed_frames=1 if confirmed else 0,
+        )
+
+    def _update_per_class(
+        self,
+        dets: list[RawDetection],
+        high_indices: list[int],
+        low_indices: list[int],
+        frame_idx: int,
+        ts_ms: int,
+    ) -> None:
+        cfg = self.config
+        s4_min_biou = cfg.min_biou_low if cfg.min_biou_low is not None else cfg.min_biou_s1
+        tent_beta = cfg.tentative_beta if cfg.tentative_beta is not None else 0.0
+        cids = sorted({t.class_id for t in self._tracks} | {d.class_id for d in dets})
+        ordered_tracks: list[_Tracklet] = []
+
+        for cid in cids:
+            cls_trks = [i for i, t in enumerate(self._tracks) if t.class_id == cid]
+            cls_high = [j for j in high_indices if dets[j].class_id == cid]
+            cls_low = [j for j in low_indices if dets[j].class_id == cid]
+
+            confirmed_active = [
+                i
+                for i in cls_trks
+                if self._tracks[i].confirmed and self._tracks[i].time_since_update == 1
+            ]
+            confirmed_lost = [
+                i
+                for i in cls_trks
+                if self._tracks[i].confirmed and self._tracks[i].time_since_update > 1
+            ]
+            tentative_trks = [i for i in cls_trks if not self._tracks[i].confirmed]
+
+            matched_trks: set[int] = set()
+            used_dets: set[int] = set()
+            matched_order: list[int] = []
+
+            for ti, dj in self._match_stage(
+                confirmed_active, cls_high, dets, cfg.beta_1, cfg.min_biou_s1
+            ):
+                self._apply_match(ti, dets[dj], frame_idx, ts_ms)
+                matched_trks.add(ti)
+                used_dets.add(dj)
+                matched_order.append(ti)
+
+            rem_high = [j for j in cls_high if j not in used_dets]
+            stage2_trks = [i for i in confirmed_active if i not in matched_trks] + confirmed_lost
+            for ti, dj in self._match_stage(
+                stage2_trks, rem_high, dets, cfg.b_base, cfg.min_biou_s2
+            ):
+                self._apply_match(ti, dets[dj], frame_idx, ts_ms)
+                matched_trks.add(ti)
+                used_dets.add(dj)
+                matched_order.append(ti)
+
+            if cfg.enable_stage3_ext:
+                rem_high = [j for j in cls_high if j not in used_dets]
+                stage3_trks = [
+                    i
+                    for i in confirmed_lost
+                    if i not in matched_trks
+                    and self._tracks[i].time_since_update <= cfg.stage3_max_tsu
+                ]
+                for ti, dj in self._match_stage(
+                    stage3_trks, rem_high, dets, 2.0 * cfg.b_base, cfg.min_biou_s3
+                ):
+                    self._apply_match(ti, dets[dj], frame_idx, ts_ms)
+                    matched_trks.add(ti)
+                    used_dets.add(dj)
+                    matched_order.append(ti)
+
+            if cfg.enable_stage4_low and cls_low:
+                stage4_pool = (
+                    confirmed_active + confirmed_lost
+                    if cfg.stage4_low_include_lost
+                    else confirmed_active
+                )
+                stage4_trks = [i for i in stage4_pool if i not in matched_trks]
+                for ti, dj in self._match_stage(
+                    stage4_trks, cls_low, dets, cfg.beta_1, s4_min_biou
+                ):
+                    self._apply_match(ti, dets[dj], frame_idx, ts_ms)
+                    matched_trks.add(ti)
+                    used_dets.add(dj)
+                    matched_order.append(ti)
+
+            rem_high = [j for j in cls_high if j not in used_dets]
+            for ti, dj in self._match_stage(
+                tentative_trks, rem_high, dets, tent_beta, cfg.tentative_iou_threshold
+            ):
+                self._apply_match(ti, dets[dj], frame_idx, ts_ms)
+                matched_trks.add(ti)
+                used_dets.add(dj)
+                matched_order.append(ti)
+
+            cls_surviving = [self._tracks[ti] for ti in matched_order]
+            for ti in confirmed_active + confirmed_lost + tentative_trks:
+                if ti not in matched_trks:
+                    cls_surviving.append(self._tracks[ti])
+
+            active_boxes_for_guard = [
+                t.xyxy for t in cls_surviving if t.confirmed and t.time_since_update == 0
+            ]
+            for dj in cls_high:
+                if dj in used_dets:
+                    continue
+                det = dets[dj]
+                if det.conf < cfg.activation_thres:
+                    continue
+                if cfg.enable_spawn_guard and active_boxes_for_guard:
+                    iou_guard = compute_iou_matrix([det.xyxy], active_boxes_for_guard)
+                    if float(np.max(iou_guard)) >= cfg.spawn_overlap_iou_max:
+                        continue
+                spawned = self._spawn_tracklet(det, frame_idx, ts_ms)
+                cls_surviving.append(spawned)
+                if spawned.confirmed:
+                    active_boxes_for_guard.append(det.xyxy)
+
+            ordered_tracks.extend(cls_surviving)
+
+        self._tracks = ordered_tracks
 
     def update(
         self,
@@ -524,6 +775,13 @@ class PythonUnifiedTracker:
 
         high_indices = [i for i, d in enumerate(dets) if d.conf >= cfg.high_conf]
         low_indices = [i for i, d in enumerate(dets) if cfg.conf_low <= d.conf < cfg.high_conf]
+
+        if cfg.per_class_order and not cfg.cross_class_matching:
+            self._update_per_class(dets, high_indices, low_indices, frame_idx, ts_ms)
+            self._suppress_duplicates()
+            self._prune_expired()
+            return self._build_outputs(frame_wh, include_coasting=False)
+
         used_dets: set[int] = set()
         matched_trks: set[int] = set()
 
@@ -570,9 +828,15 @@ class PythonUnifiedTracker:
 
         # Stage 4: unmatched confirmed tracks vs low-confidence detections (beta_1)
         if cfg.enable_stage4_low and low_indices:
-            stage4_trks = [i for i in (confirmed_active + confirmed_lost) if i not in matched_trks]
+            s4_min_biou = cfg.min_biou_low if cfg.min_biou_low is not None else cfg.min_biou_s1
+            stage4_pool = (
+                confirmed_active + confirmed_lost
+                if cfg.stage4_low_include_lost
+                else confirmed_active
+            )
+            stage4_trks = [i for i in stage4_pool if i not in matched_trks]
             for ti, dj in self._match_stage(
-                stage4_trks, low_indices, dets, cfg.beta_1, cfg.min_biou_s1
+                stage4_trks, low_indices, dets, cfg.beta_1, s4_min_biou
             ):
                 self._apply_match(ti, dets[dj], frame_idx, ts_ms)
                 matched_trks.add(ti)
@@ -584,8 +848,9 @@ class PythonUnifiedTracker:
             [i for i, t in enumerate(self._tracks) if not t.confirmed],
             key=lambda i: self._tracks[i].internal_id,
         )
+        tent_beta = cfg.tentative_beta if cfg.tentative_beta is not None else 0.0
         for ti, dj in self._match_stage(
-            tentative_trks, rem_high, dets, 0.0, cfg.tentative_iou_threshold
+            tentative_trks, rem_high, dets, tent_beta, cfg.tentative_iou_threshold
         ):
             self._apply_match(ti, dets[dj], frame_idx, ts_ms)
             matched_trks.add(ti)
@@ -606,29 +871,9 @@ class PythonUnifiedTracker:
                 if float(np.max(iou_guard)) >= cfg.spawn_overlap_iou_max:
                     continue
 
-            confirmed = det.conf >= cfg.instant_confirm_conf or cfg.min_consecutive_frames <= 1
-            tid = self._allocate_id() if (confirmed or not cfg.allocate_id_on_confirm) else None
-            state = initiate_kalman(det.xyxy, cfg.kalman)
-            self._tracks.append(
-                _Tracklet(
-                    internal_id=self._next_internal(),
-                    track_id=tid,
-                    state=state,
-                    xyxy=det.xyxy,
-                    conf=det.conf,
-                    class_id=det.class_id,
-                    confirmed=confirmed,
-                    hits=1,
-                    age_frames=1,
-                    time_since_update=0,
-                    start_ts_ms=ts_ms,
-                    last_ts_ms=ts_ms,
-                    last_obs_xyxy=det.xyxy,
-                    last_obs_frame=frame_idx,
-                    class_votes={det.class_id: det.conf},
-                )
-            )
-            if confirmed:
+            spawned = self._spawn_tracklet(det, frame_idx, ts_ms)
+            self._tracks.append(spawned)
+            if spawned.confirmed:
                 active_boxes_for_guard.append(det.xyxy)
 
         self._suppress_duplicates()
@@ -657,10 +902,13 @@ class PythonUnifiedTracker:
         """Return and clear closed track records accumulated so far."""
         out = list(self._closed)
         self._closed.clear()
+        if self.config.closed_track_confirmed_stats:
+            out.sort(key=lambda c: c.track_id)
         return out
 
     def flush_closed(self) -> list[ClosedTrackRecord]:
         """Close all active confirmed tracks at stream end and return all closed records."""
+        cfg = self.config
         for trk in self._tracks:
             if trk.confirmed and trk.track_id is not None:
                 self._closed.append(
@@ -669,7 +917,11 @@ class PythonUnifiedTracker:
                         class_id=trk.class_id,
                         start_ts_ms=trk.start_ts_ms,
                         end_ts_ms=trk.last_ts_ms,
-                        total_frames=trk.age_frames,
+                        total_frames=(
+                            trk.confirmed_frames
+                            if cfg.closed_track_confirmed_stats
+                            else trk.age_frames
+                        ),
                     )
                 )
         self._tracks.clear()
@@ -713,6 +965,14 @@ class UnifiedTracker:
     @property
     def backend_name(self) -> str:
         return self._backend_name
+
+    @property
+    def alive_track_count(self) -> int:
+        return int(self._impl.alive_track_count)
+
+    @property
+    def pending_track_count(self) -> int:
+        return int(self._impl.pending_track_count)
 
     def reset(self) -> None:
         self._impl.reset()

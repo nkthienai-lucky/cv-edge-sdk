@@ -37,18 +37,42 @@ def _identity_warp() -> np.ndarray:
     return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
 
 
+def _is_valid_frame(frame: Any) -> bool:
+    if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
+        return False
+    if frame.ndim == 2:
+        return bool(frame.shape[0] > 0 and frame.shape[1] > 0)
+    if frame.ndim == 3 and frame.shape[2] in (3, 4):
+        return bool(frame.shape[0] > 0 and frame.shape[1] > 0)
+    return False
+
+
+def _to_gray(resized: np.ndarray, cv2_mod: Any) -> np.ndarray:
+    if resized.ndim == 2:
+        return resized
+    if resized.shape[2] == 4:
+        return np.asarray(cv2_mod.cvtColor(resized, cv2_mod.COLOR_BGRA2GRAY))
+    return np.asarray(cv2_mod.cvtColor(resized, cv2_mod.COLOR_BGR2GRAY))
+
+
 class SparseFlowCMC:
     """Lucas-Kanade + RANSAC partial-affine Camera Motion Compensation estimator."""
 
     def __init__(self, config: CMCConfig | None = None) -> None:
         self.config = config if config is not None else CMCConfig()
         self._prev_gray: np.ndarray | None = None
+        self._prev_bg_mask: np.ndarray | None = None
+        self._prev_shape: tuple[int, int] | None = None
+        self._prev_frame_id: int | None = None
         self._prev_ts_ms: int | None = None
         self.last_fallback_reason: str | None = None
 
     def reset(self) -> None:
         """Reset temporal frame history."""
         self._prev_gray = None
+        self._prev_bg_mask = None
+        self._prev_shape = None
+        self._prev_frame_id = None
         self._prev_ts_ms = None
         self.last_fallback_reason = None
 
@@ -61,8 +85,11 @@ class SparseFlowCMC:
         ts_ms: int | None = None,
     ) -> np.ndarray:
         """Estimate 2x3 affine matrix mapping previous frame points to current frame."""
-        _ = frame_id
         import cv2
+
+        if not _is_valid_frame(frame_bgr):
+            self.last_fallback_reason = "empty_frame"
+            return _identity_warp()
 
         cfg = self.config
         h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
@@ -72,25 +99,9 @@ class SparseFlowCMC:
         scale_y = sh / float(h)
 
         resized = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        gray = _to_gray(resized, cv2)
 
-        if self._prev_gray is None:
-            self._prev_gray = gray
-            self._prev_ts_ms = ts_ms
-            self.last_fallback_reason = "first_frame"
-            return _identity_warp()
-
-        if (
-            ts_ms is not None
-            and self._prev_ts_ms is not None
-            and (ts_ms - self._prev_ts_ms) > cfg.max_gap_ms
-        ):
-            self._prev_gray = gray
-            self._prev_ts_ms = ts_ms
-            self.last_fallback_reason = "gap_exceeded"
-            return _identity_warp()
-
-        mask = np.full((sh, sw), 255, dtype=np.uint8)
+        curr_mask = np.full((sh, sw), 255, dtype=np.uint8)
         if mask_boxes:
             margin_x = cfg.mask_margin_px * scale_x
             margin_y = cfg.mask_margin_px * scale_y
@@ -100,18 +111,65 @@ class SparseFlowCMC:
                 mx2 = min(sw, int(math.ceil(x2 * scale_x + margin_x)))
                 my2 = min(sh, int(math.ceil(y2 * scale_y + margin_y)))
                 if mx2 > mx1 and my2 > my1:
-                    mask[my1:my2, mx1:mx2] = 0
+                    curr_mask[my1:my2, mx1:mx2] = 0
+
+        if self._prev_gray is None or self._prev_bg_mask is None:
+            self._prev_gray = gray
+            self._prev_bg_mask = curr_mask
+            self._prev_shape = (h, w)
+            self._prev_frame_id = frame_id
+            self._prev_ts_ms = ts_ms
+            self.last_fallback_reason = "first_frame"
+            return _identity_warp()
+
+        if self._prev_shape is not None and self._prev_shape != (h, w):
+            self._prev_gray = gray
+            self._prev_bg_mask = curr_mask
+            self._prev_shape = (h, w)
+            self._prev_frame_id = frame_id
+            self._prev_ts_ms = ts_ms
+            self.last_fallback_reason = "resolution_changed"
+            return _identity_warp()
+
+        if (
+            frame_id is not None
+            and self._prev_frame_id is not None
+            and frame_id <= self._prev_frame_id
+        ) or (ts_ms is not None and self._prev_ts_ms is not None and ts_ms < self._prev_ts_ms):
+            self._prev_gray = gray
+            self._prev_bg_mask = curr_mask
+            self._prev_shape = (h, w)
+            self._prev_frame_id = frame_id
+            self._prev_ts_ms = ts_ms
+            self.last_fallback_reason = "non_monotonic_frame"
+            return _identity_warp()
+
+        if (
+            ts_ms is not None
+            and self._prev_ts_ms is not None
+            and (ts_ms - self._prev_ts_ms) > cfg.max_gap_ms
+        ):
+            self._prev_gray = gray
+            self._prev_bg_mask = curr_mask
+            self._prev_shape = (h, w)
+            self._prev_frame_id = frame_id
+            self._prev_ts_ms = ts_ms
+            self.last_fallback_reason = "gap_exceeded"
+            return _identity_warp()
 
         pts_prev = cv2.goodFeaturesToTrack(
             self._prev_gray,
             maxCorners=cfg.max_corners,
             qualityLevel=cfg.quality_level,
             minDistance=cfg.min_distance,
-            mask=mask,
+            mask=self._prev_bg_mask,
             blockSize=cfg.block_size,
         )
         if pts_prev is None or len(pts_prev) < cfg.min_features:
             self._prev_gray = gray
+            self._prev_bg_mask = curr_mask
+            self._prev_shape = (h, w)
+            self._prev_frame_id = frame_id
             self._prev_ts_ms = ts_ms
             self.last_fallback_reason = "insufficient_features"
             return _identity_warp()
@@ -122,19 +180,44 @@ class SparseFlowCMC:
         pts_curr, status, _ = flow_res
         if pts_curr is None or status is None:
             self._prev_gray = gray
+            self._prev_bg_mask = curr_mask
+            self._prev_shape = (h, w)
+            self._prev_frame_id = frame_id
             self._prev_ts_ms = ts_ms
             self.last_fallback_reason = "flow_failed"
             return _identity_warp()
 
-        valid = status.reshape(-1) == 1
-        p0 = pts_prev[valid].reshape(-1, 2)
-        p1 = pts_curr[valid].reshape(-1, 2)
-        if len(p0) < cfg.min_inliers:
+        p0_all = np.asarray(pts_prev, dtype=np.float64).reshape(-1, 2)
+        p1_all = np.asarray(pts_curr, dtype=np.float64).reshape(-1, 2)
+        st_all = np.asarray(status).reshape(-1)
+        valid_p0: list[list[float]] = []
+        valid_p1: list[list[float]] = []
+        for idx in range(len(p0_all)):
+            if int(st_all[idx]) != 1:
+                continue
+            x0, y0 = float(p0_all[idx, 0]), float(p0_all[idx, 1])
+            x1, y1 = float(p1_all[idx, 0]), float(p1_all[idx, 1])
+            if not (
+                math.isfinite(x0) and math.isfinite(y0) and math.isfinite(x1) and math.isfinite(y1)
+            ):
+                continue
+            rx = round(x1)
+            ry = round(y1)
+            if 0 <= rx < sw and 0 <= ry < sh and curr_mask[ry, rx] > 0:
+                valid_p0.append([x0, y0])
+                valid_p1.append([x1, y1])
+
+        if len(valid_p0) < cfg.min_inliers:
             self._prev_gray = gray
+            self._prev_bg_mask = curr_mask
+            self._prev_shape = (h, w)
+            self._prev_frame_id = frame_id
             self._prev_ts_ms = ts_ms
             self.last_fallback_reason = "insufficient_tracked_points"
             return _identity_warp()
 
+        p0 = np.asarray(valid_p0, dtype=np.float64)
+        p1 = np.asarray(valid_p1, dtype=np.float64)
         ransac_res: tuple[Any, Any] = cv2.estimateAffinePartial2D(
             p0,
             p1,
@@ -143,6 +226,9 @@ class SparseFlowCMC:
         )
         aff_scaled, inliers = ransac_res
         self._prev_gray = gray
+        self._prev_bg_mask = curr_mask
+        self._prev_shape = (h, w)
+        self._prev_frame_id = frame_id
         self._prev_ts_ms = ts_ms
 
         if aff_scaled is None or inliers is None or int(np.sum(inliers)) < cfg.min_inliers:

@@ -15,46 +15,52 @@ from typing import Any, TextIO
 
 from cv_edge_sdk.observability.errors import normalize_error_code
 
-_URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:/\s@]+):([^@/\s]+)@")
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
-_BASIC_RE = re.compile(r"\bBasic\s+([A-Za-z0-9._~+/:=-]+)", re.IGNORECASE)
+_URI_CRED_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#\"']+)@")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?:\[REDACTED\]|[^\s\"',;)\]}]+)")
+_BASIC_RE = re.compile(r"(?i)\b(Basic)\s+(\[REDACTED\]|[^\s\"',;)\]}]+)")
+_BASIC_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+_BASIC_DIGIT_OR_SYM_RE = re.compile(r"[0-9+/=_]")
 _KGAT_RE = re.compile(r"\bKGAT_[A-Za-z0-9_-]+\b")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|token|api[-_]?key|authorization|dsn|kaggle[-_]?key)\b"
-    r"(\s*[:=]\s*)([^\s,;\"']+)"
+    r"""(?i)\b([A-Za-z0-9_.-]*(?:api[-_]?key|authorization|token|password|passwd|secret(?:[-_]?key)?|dsn|kaggle[-_]?key))(["']?\s*[:=]\s*)"""
+    r"""(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+(?:\[REDACTED\]|[^\s"',;)\]}]+)|[^\s,;&"')\]}]+)"""
 )
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?i)^(?:.*[-_])?(?:password|passwd|secret|token|api[-_]?key|authorization|dsn|kaggle[-_]?key)$"
+    r"(?i)(password|passwd|secret|token|api[-_]?key|authorization|dsn|kaggle[-_]?key)"
 )
 
 
 def _is_plausible_basic_token(token: str) -> bool:
     """Heuristic distinguishing Basic auth credentials from plain English words."""
-    if ":" in token:
-        return True
-    if len(token) < 8:
+    if not _BASIC_TOKEN_CHARS_RE.fullmatch(token):
         return False
-    if any(ch in token for ch in "+/=_") or any(ch.isdigit() for ch in token):
+    if len(token) >= 4 and token.endswith("="):
         return True
-    padded = token + "=" * ((4 - len(token) % 4) % 4)
-    try:
-        decoded = base64.b64decode(padded, validate=True)
-    except (binascii.Error, ValueError):
-        return False
-    return b":" in decoded
+    if len(token) >= 8 and _BASIC_DIGIT_OR_SYM_RE.search(token):
+        return True
+    if len(token) >= 4:
+        padded = token + ("=" * ((-len(token)) % 4))
+        try:
+            decoded = base64.b64decode(padded, validate=True).decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return False
+        if ":" in decoded:
+            user, secret = decoded.split(":", 1)
+            return bool(user and secret)
+    return False
+
+
+def _scrub_basic_match(match: re.Match[str]) -> str:
+    prefix, token = match.group(1), match.group(2)
+    if token == "[REDACTED]" or _is_plausible_basic_token(token):
+        return f"{prefix} [REDACTED]"
+    return match.group(0)
 
 
 def _scrub_string(text: str) -> str:
     scrubbed = _URI_CRED_RE.sub(r"\1***:***@", text)
     scrubbed = _BEARER_RE.sub("Bearer [REDACTED]", scrubbed)
-
-    def _replace_basic(match: re.Match[str]) -> str:
-        tok = match.group(1)
-        if _is_plausible_basic_token(tok):
-            return "Basic [REDACTED]"
-        return match.group(0)
-
-    scrubbed = _BASIC_RE.sub(_replace_basic, scrubbed)
+    scrubbed = _BASIC_RE.sub(_scrub_basic_match, scrubbed)
     scrubbed = _KGAT_RE.sub("[REDACTED]", scrubbed)
     scrubbed = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", scrubbed)
     return scrubbed
@@ -64,15 +70,14 @@ def scrub_secrets(value: Any) -> Any:
     """Recursively redact URIs, Bearer/Basic tokens, Kaggle tokens, and sensitive fields."""
     if isinstance(value, str):
         return _scrub_string(value)
-    if isinstance(value, bytes):
-        return _scrub_string(value.decode("utf-8", errors="replace"))
+    if isinstance(value, (bytes, bytearray)):
+        return _scrub_string(bytes(value).decode("utf-8", errors="replace"))
     if isinstance(value, BaseException):
         return _scrub_string(str(value))
     if isinstance(value, Mapping):
         out: dict[Any, Any] = {}
         for k, v in value.items():
-            key_str = str(k)
-            if _SENSITIVE_KEY_RE.match(key_str):
+            if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k):
                 out[k] = "[REDACTED]"
             else:
                 out[k] = scrub_secrets(v)
@@ -135,6 +140,10 @@ class StructuredLogger:
                 suppressed_count = self._suppressed.pop(key, 0)
                 self._last_emitted[key] = now
 
+            scrubbed_msg = scrub_secrets(msg)
+            if not isinstance(scrubbed_msg, (str, int, float, bool, type(None), dict, list)):
+                scrubbed_msg = _scrub_string(str(scrubbed_msg))
+
             record: dict[str, Any] = {
                 "ts_iso": datetime.now(UTC).isoformat(),
                 "level": level,
@@ -144,13 +153,16 @@ class StructuredLogger:
                 "frame_id": frame_id,
                 "trace_id": trace_id,
                 "error_code": code_str,
-                "msg": scrub_secrets(msg),
+                "msg": scrubbed_msg,
                 "latency_ms": latency_ms,
                 "suppressed_count": suppressed_count,
                 "context": scrub_secrets(dict(context)) if context is not None else {},
             }
             target = self._stream if self._stream is not None else sys.stderr
-            target.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            target.write(
+                json.dumps(record, ensure_ascii=False, default=lambda obj: _scrub_string(str(obj)))
+                + "\n"
+            )
             target.flush()
             return True
 

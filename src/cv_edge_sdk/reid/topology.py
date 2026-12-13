@@ -22,7 +22,8 @@ class CameraCalib:
     ground_z0: float = 0.0
     cam_origin_xyz: tuple[float, float, float] | None = None
     max_world_dist_m: float = 80.0
-    max_meters_per_pixel: float = 0.35
+    max_meters_per_pixel: float | None = 0.35
+    distance_2d: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +36,8 @@ class TransitionEdge:
     max_dt_ms: int
     max_speed_mps: float = 35.0
     max_distance_m: float | None = None
+    mu_ms: float | None = None
+    sigma_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,22 +108,38 @@ class CameraProjector:
     def project_point(self, uv: tuple[float, float]) -> tuple[float, float] | None:
         """Project pixel (u, v) onto ground plane (X, Y), returning None if invalid/out of range."""
         u, v = float(uv[0]), float(uv[1])
+        if not (math.isfinite(u) and math.isfinite(v)):
+            return None
         if self._h is not None:
             p = self._h @ np.array([u, v, 1.0], dtype=np.float64)
             w_h = float(p[2])
-            if abs(w_h) <= 1e-9:
+            if not math.isfinite(w_h) or abs(w_h) <= 1e-9:
                 return None
             xw = float(p[0] / w_h)
             yw = float(p[1] / w_h)
-
-            # Local Jacobian (meters/pixel) check
-            j00 = float((self._h[0, 0] * w_h - p[0] * self._h[2, 0]) / (w_h * w_h))
-            j01 = float((self._h[0, 1] * w_h - p[0] * self._h[2, 1]) / (w_h * w_h))
-            j10 = float((self._h[1, 0] * w_h - p[1] * self._h[2, 0]) / (w_h * w_h))
-            j11 = float((self._h[1, 1] * w_h - p[1] * self._h[2, 1]) / (w_h * w_h))
-            mpp = max(math.hypot(j00, j10), math.hypot(j01, j11))
-            if mpp > self.calib.max_meters_per_pixel:
+            if not (math.isfinite(xw) and math.isfinite(yw)):
                 return None
+
+            if self.calib.max_meters_per_pixel is not None:
+                # Local Jacobian (meters/pixel) check
+                j00 = float((self._h[0, 0] * w_h - p[0] * self._h[2, 0]) / (w_h * w_h))
+                j01 = float((self._h[0, 1] * w_h - p[0] * self._h[2, 1]) / (w_h * w_h))
+                j10 = float((self._h[1, 0] * w_h - p[1] * self._h[2, 0]) / (w_h * w_h))
+                j11 = float((self._h[1, 1] * w_h - p[1] * self._h[2, 1]) / (w_h * w_h))
+                mpp = max(math.hypot(j00, j10), math.hypot(j01, j11))
+                if mpp > self.calib.max_meters_per_pixel:
+                    return None
+
+            if self.calib.extrinsic_matrix is not None:
+                e_mat = np.asarray(self.calib.extrinsic_matrix, dtype=np.float64)
+                x_fwd = float(
+                    (e_mat[0, 0] * xw)
+                    + (e_mat[0, 1] * yw)
+                    + (e_mat[0, 2] * self.calib.ground_z0)
+                    + e_mat[0, 3]
+                )
+                if not math.isfinite(x_fwd) or x_fwd <= 0.0:
+                    return None
         else:
             mat = np.asarray(self.calib.extrinsic_matrix, dtype=np.float64)
             if mat.shape not in ((3, 4), (4, 4)):
@@ -146,8 +165,12 @@ class CameraProjector:
         if self.calib.cam_origin_xyz is not None:
             dx = xw - self.calib.cam_origin_xyz[0]
             dy = yw - self.calib.cam_origin_xyz[1]
-            dz = self.calib.ground_z0 - self.calib.cam_origin_xyz[2]
-            if math.sqrt(dx * dx + dy * dy + dz * dz) > self.calib.max_world_dist_m:
+            if self.calib.distance_2d:
+                dist = math.hypot(dx, dy)
+            else:
+                dz = self.calib.ground_z0 - self.calib.cam_origin_xyz[2]
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if not math.isfinite(dist) or dist > self.calib.max_world_dist_m:
                 return None
         elif math.hypot(xw, yw) > self.calib.max_world_dist_m:
             return None
