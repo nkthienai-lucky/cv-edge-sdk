@@ -380,3 +380,17 @@ def test_p1_cmc_preset_full_feature_rust_python_parity() -> None:
     assert flushed_py == flushed_rs
     assert len(flushed_rs) >= 1
     assert all(rec.total_frames >= 1 for rec in flushed_rs)
+
+
+def test_p1_preset_size_ratio_max_one_rust_parity() -> None:
+    cfg = UnifiedTrackerConfig.p1_cmc_preset(size_ratio_max=1.0)
+    py_trk = UnifiedTracker(cfg, backend="python")
+    rs_trk = UnifiedTracker(cfg, backend="rust")
+    det_f0 = [RawDetection(xyxy=(10.0, 10.0, 50.0, 50.0), conf=0.9, class_id=2)]
+    det_f1 = [RawDetection(xyxy=(12.0, 12.0, 62.0, 62.0), conf=0.9, class_id=2)]
+    for fi, dets in ((0, det_f0), (1, det_f1)):
+        py_res = py_trk.update(dets, frame_idx=fi, ts_ms=fi * 100)
+        rs_res = rs_trk.update(dets, frame_idx=fi, ts_ms=fi * 100)
+        assert [p.track_id for p in py_res] == [r.track_id for r in rs_res]
+        for p, r in zip(py_res, rs_res, strict=True):
+            assert np.allclose(p.xyxy, r.xyxy, atol=1e-9)

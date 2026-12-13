@@ -448,3 +448,14 @@ def test_reid_helpers_pooling_modes_topology_and_gallery_clear() -> None:
         gal.clear()
         assert len(gal) == 0
         assert gal.search([1.0, 0.0, 0.0, 0.0], top_k=5, min_sim=-1.0) == []
+
+
+def test_p1_preset_size_ratio_max_one_python() -> None:
+    cfg = UnifiedTrackerConfig.p1_cmc_preset(size_ratio_max=1.0)
+    assert cfg.size_ratio_max == 1.0
+    py_trk = UnifiedTracker(cfg, backend="python")
+    det_f0 = [RawDetection(xyxy=(10.0, 10.0, 50.0, 50.0), conf=0.9, class_id=2)]
+    det_f1 = [RawDetection(xyxy=(12.0, 12.0, 62.0, 62.0), conf=0.9, class_id=2)]
+    res_f0 = py_trk.update(det_f0, frame_idx=0, ts_ms=0)
+    res_f1 = py_trk.update(det_f1, frame_idx=1, ts_ms=100)
+    assert isinstance(res_f0, list) and isinstance(res_f1, list)
