@@ -1,19 +1,24 @@
 {
-  "git_sha": "27c9995",
+  "git_sha": "08d5b82",
   "hardware": {
     "cpu": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz",
     "gpu": "NVIDIA GeForce RTX 5060, 12.0",
     "python": "3.12.16"
   },
   "inference_cpu": {
-    "ort_cpu_ms": 0.0589,
-    "openvino_cpu_ms": 0.2738,
+    "ort_cpu_ms": 0.0521,
+    "openvino_cpu_ms": 0.2718,
     "max_abs_diff": 1.1920928955078125e-07,
     "passed": true
   },
   "inference_gpu": {
-    "available": false,
-    "reason": "[CV_MODEL_002] CUDAExecutionProvider unavailable; active providers=['CPUExecutionProvider']"
+    "available": true,
+    "ort_cuda_ms": 0.3754,
+    "trt_fp16_ms": 15.4222,
+    "max_abs_diff": 0.0007711052894592285,
+    "trt_version": "10.16.1.11",
+    "sm_capability": "sm_120",
+    "passed": true
   },
   "precision_gate": {
     "pass_case_recommended": "trt_int8",
@@ -23,28 +28,28 @@
   "tracker_p1_cmc": {
     "frames": 200,
     "objects_per_frame": 25,
-    "python_ms": 672.792,
-    "rust_ms": 20.01,
-    "speedup": 33.62,
+    "python_ms": 906.554,
+    "rust_ms": 23.324,
+    "speedup": 38.87,
     "max_abs_bbox_diff": 0.0,
     "id_mismatches": 0
   },
   "tracker_p2_perspective": {
     "frames": 200,
     "objects_per_frame": 25,
-    "python_ms": 584.02,
-    "rust_ms": 20.739,
-    "speedup": 28.16,
-    "max_abs_bbox_diff": 0.0,
+    "python_ms": 885.646,
+    "rust_ms": 84.727,
+    "speedup": 10.45,
+    "max_abs_bbox_diff": 1.1368683772161603e-13,
     "id_mismatches": 0
   },
   "vector_gallery_1k": {
     "entries": 1000,
     "queries": 50,
     "dim": 512,
-    "python_ms": 1026.334,
-    "rust_ms": 110.308,
-    "speedup": 9.3,
+    "python_ms": 1165.755,
+    "rust_ms": 117.198,
+    "speedup": 9.95,
     "max_abs_diff": 2.715172670031407e-09,
     "top_k_order_matches": "50/50"
   },
@@ -52,9 +57,9 @@
     "entries": 10000,
     "queries": 50,
     "dim": 512,
-    "python_ms": 10552.818,
-    "rust_ms": 1173.602,
-    "speedup": 8.99,
+    "python_ms": 10920.274,
+    "rust_ms": 1245.205,
+    "speedup": 8.77,
     "max_abs_diff": 2.8770146265344465e-09,
     "top_k_order_matches": "50/50"
   },
