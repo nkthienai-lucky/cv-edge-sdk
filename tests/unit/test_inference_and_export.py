@@ -152,6 +152,10 @@ def test_openvino_prepostprocessor_and_onnx_letterbox_parity(tmp_path: Path) -> 
     b2, c2, k2 = ov_runner.infer_bgr_letterbox(  # type: ignore[attr-defined]
         frame_bgr, imgsz_hw=(64, 64), conf_thres=0.5, class_indices=(1, 2)
     )
+    assert isinstance(ov_runner, OpenVinoTensorRunner)
+    assert ov_runner.inference_precision == "f32"
+    ppp_compiled = ov_runner._ppp_requests[(64, 64)].get_compiled_model()
+    assert str(ppp_compiled.get_property("INFERENCE_PRECISION_HINT").get_type_name()) == "f32"
     assert k1.tolist() == [1, 2]
     assert k2.tolist() == [1, 2]
     assert np.allclose(b1, b2, atol=1e-4)

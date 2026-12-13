@@ -7,11 +7,14 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
+
+if TYPE_CHECKING:
+    from cv_edge_sdk.inference.openvino import OvInferencePrecision
 
 BackendName = Literal["onnx_cpu", "onnx_cuda", "openvino_cpu", "trt_fp16", "trt_int8"]
 
@@ -174,7 +177,7 @@ def create_tensor_runner(
     device: str = "cuda:0",
     require_cuda: bool = False,
     cache_dir: Path | str | None = None,
-    ov_inference_precision: Literal["f32", "bf16", "f16"] | None = None,
+    ov_inference_precision: OvInferencePrecision | None = None,
     verify_sha256: bool = True,
     strict_meta: bool = False,
     registry: ErrorRegistry | None = None,

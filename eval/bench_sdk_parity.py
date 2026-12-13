@@ -97,7 +97,9 @@ def _bench_inference_cpu(tmp: Path) -> dict[str, Any]:
     onnx_path = _make_conv_onnx(tmp / "bench.onnx", hw=64)
     ov_xml = export_openvino_ir(onnx_path, tmp / "bench.xml", imgsz_hw=(64, 64))
     ort = create_tensor_runner(onnx_path, "onnx_cpu")
-    ov = create_tensor_runner(ov_xml, "openvino_cpu", cache_dir=tmp / "ov_cache")
+    ov = create_tensor_runner(
+        ov_xml, "openvino_cpu", cache_dir=tmp / "ov_cache", ov_inference_precision="f32"
+    )
 
     batch = np.random.default_rng(13).random((1, 3, 64, 64), dtype=np.float32)
     for _ in range(5):
