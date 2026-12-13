@@ -12,6 +12,10 @@ pub struct KalmanConfig {
     pub nsa_alpha_min: f64,
     pub nsa_alpha_max: f64,
     pub coasting_velocity_damping: f64,
+    pub nsa_inv_conf_var: bool,
+    pub damp_pos_velocity: bool,
+    pub min_box_size: f64,
+    pub init_pos_uses_qp: bool,
 }
 
 impl Default for KalmanConfig {
@@ -27,6 +31,10 @@ impl Default for KalmanConfig {
             nsa_alpha_min: 0.05,
             nsa_alpha_max: 1.0,
             coasting_velocity_damping: 0.85,
+            nsa_inv_conf_var: false,
+            damp_pos_velocity: true,
+            min_box_size: 1e-3,
+            init_pos_uses_qp: false,
         }
     }
 }
@@ -117,19 +125,45 @@ fn solve_4x4_cholesky(s: &[[f64; 4]; 4], rhs: &[[f64; 8]; 4]) -> [[f64; 8]; 4] {
     x
 }
 
+fn clamp_dimensions(mean: &mut [f64; 8], min_box_size: f64) {
+    if min_box_size >= 1.0 {
+        for (size_idx, vel_idx) in [(2_usize, 6_usize), (3_usize, 7_usize)] {
+            if mean[size_idx] <= min_box_size {
+                mean[size_idx] = min_box_size;
+                if mean[vel_idx] <= 0.0 {
+                    mean[vel_idx] = 0.0;
+                }
+            }
+        }
+    } else {
+        mean[2] = mean[2].max(min_box_size);
+        mean[3] = mean[3].max(min_box_size);
+    }
+}
+
 pub fn initiate_kalman(xyxy: [f64; 4], cfg: &KalmanConfig) -> KalmanState {
     let [x1, y1, x2, y2] = xyxy;
-    let w = (x2 - x1).max(1e-3);
-    let h = (y2 - y1).max(1e-3);
+    let w = (x2 - x1).max(cfg.min_box_size);
+    let h = (y2 - y1).max(cfg.min_box_size);
     let xc = 0.5 * (x1 + x2);
     let yc = 0.5 * (y1 + y2);
     let mean = [xc, yc, w, h, 0.0, 0.0, 0.0, 0.0];
 
+    let sp_init = if cfg.init_pos_uses_qp {
+        cfg.sigma_qp
+    } else {
+        cfg.sigma_p
+    };
+    let ss_init = if cfg.init_pos_uses_qp {
+        cfg.sigma_qs
+    } else {
+        cfg.sigma_s
+    };
     let std = [
-        2.0 * cfg.sigma_p * w,
-        2.0 * cfg.sigma_p * h,
-        2.0 * cfg.sigma_s * w,
-        2.0 * cfg.sigma_s * h,
+        2.0 * sp_init * w,
+        2.0 * sp_init * h,
+        2.0 * ss_init * w,
+        2.0 * ss_init * h,
         10.0 * cfg.sigma_qv * w,
         10.0 * cfg.sigma_qv * h,
         10.0 * cfg.sigma_qvs * w,
@@ -145,12 +179,18 @@ pub fn initiate_kalman(xyxy: [f64; 4], cfg: &KalmanConfig) -> KalmanState {
 pub fn predict_kalman(state: &KalmanState, cfg: &KalmanConfig, is_lost: bool) -> KalmanState {
     let mut mean = state.mean;
     if is_lost {
-        for v in &mut mean[4..8] {
-            *v *= cfg.coasting_velocity_damping;
+        if cfg.damp_pos_velocity {
+            for v in &mut mean[4..8] {
+                *v *= cfg.coasting_velocity_damping;
+            }
+        } else {
+            for v in &mut mean[6..8] {
+                *v *= cfg.coasting_velocity_damping;
+            }
         }
     }
-    let ref_w = mean[2].max(1e-3);
-    let ref_h = mean[3].max(1e-3);
+    let ref_w = mean[2].max(cfg.min_box_size);
+    let ref_h = mean[3].max(cfg.min_box_size);
 
     let mut f_mat = [[0.0_f64; 8]; 8];
     for i in 0..8 {
@@ -168,8 +208,7 @@ pub fn predict_kalman(state: &KalmanState, cfg: &KalmanConfig, is_lost: bool) ->
         }
         mean_new[i] = s;
     }
-    mean_new[2] = mean_new[2].max(1e-3);
-    mean_new[3] = mean_new[3].max(1e-3);
+    clamp_dimensions(&mut mean_new, cfg.min_box_size);
 
     let std_q = [
         cfg.sigma_qp * ref_w,
@@ -201,33 +240,55 @@ pub fn update_kalman(
     cfg: &KalmanConfig,
 ) -> KalmanState {
     let [x1, y1, x2, y2] = xyxy;
+    let z_min_wh = if cfg.nsa_inv_conf_var { 0.0 } else { 1e-3 };
     let z = [
         0.5 * (x1 + x2),
         0.5 * (y1 + y2),
-        (x2 - x1).max(1e-3),
-        (y2 - y1).max(1e-3),
+        (x2 - x1).max(z_min_wh),
+        (y2 - y1).max(z_min_wh),
     ];
 
-    let alpha = if cfg.use_nsa_kalman {
-        (1.0 - conf).clamp(cfg.nsa_alpha_min, cfg.nsa_alpha_max)
+    let ref_w = state.mean[2].max(cfg.min_box_size);
+    let ref_h = state.mean[3].max(cfg.min_box_size);
+
+    let r_diag = if cfg.nsa_inv_conf_var {
+        let alpha = if cfg.use_nsa_kalman {
+            let c = conf.clamp(1e-3, 1.0);
+            ((1.0 - c) / c).clamp(cfg.nsa_alpha_min, cfg.nsa_alpha_max)
+        } else {
+            1.0
+        };
+        let r_std = [
+            cfg.sigma_p * ref_w,
+            cfg.sigma_p * ref_h,
+            cfg.sigma_s * ref_w,
+            cfg.sigma_s * ref_h,
+        ];
+        [
+            alpha * r_std[0] * r_std[0],
+            alpha * r_std[1] * r_std[1],
+            alpha * r_std[2] * r_std[2],
+            alpha * r_std[3] * r_std[3],
+        ]
     } else {
-        1.0
+        let alpha = if cfg.use_nsa_kalman {
+            (1.0 - conf).clamp(cfg.nsa_alpha_min, cfg.nsa_alpha_max)
+        } else {
+            1.0
+        };
+        let r_std = [
+            alpha * cfg.sigma_p * ref_w,
+            alpha * cfg.sigma_p * ref_h,
+            alpha * cfg.sigma_s * ref_w,
+            alpha * cfg.sigma_s * ref_h,
+        ];
+        [
+            r_std[0] * r_std[0],
+            r_std[1] * r_std[1],
+            r_std[2] * r_std[2],
+            r_std[3] * r_std[3],
+        ]
     };
-
-    let ref_w = state.mean[2].max(1e-3);
-    let ref_h = state.mean[3].max(1e-3);
-    let r_std = [
-        alpha * cfg.sigma_p * ref_w,
-        alpha * cfg.sigma_p * ref_h,
-        alpha * cfg.sigma_s * ref_w,
-        alpha * cfg.sigma_s * ref_h,
-    ];
-    let r_diag = [
-        r_std[0] * r_std[0],
-        r_std[1] * r_std[1],
-        r_std[2] * r_std[2],
-        r_std[3] * r_std[3],
-    ];
 
     let mut s_mat = [[0.0_f64; 4]; 4];
     for i in 0..4 {
@@ -266,8 +327,7 @@ pub fn update_kalman(
         }
         mean_new[i] += delta;
     }
-    mean_new[2] = mean_new[2].max(1e-3);
-    mean_new[3] = mean_new[3].max(1e-3);
+    clamp_dimensions(&mut mean_new, cfg.min_box_size);
 
     // Joseph form: I_KH = I_8 - K @ H (H = [I_4 | 0_4])
     let mut i_kh = [[0.0_f64; 8]; 8];
@@ -295,7 +355,29 @@ pub fn update_kalman(
     }
 }
 
-pub fn warp_kalman_state(state: &KalmanState, affine: &[[f64; 3]; 2]) -> KalmanState {
+pub fn warp_kalman_state(
+    state: &KalmanState,
+    affine: &[[f64; 3]; 2],
+    min_box_size: f64,
+) -> KalmanState {
+    let ident = [[1.0_f64, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mut max_diff = 0.0_f64;
+    for r in 0..2 {
+        for c in 0..3 {
+            max_diff = max_diff.max((affine[r][c] - ident[r][c]).abs());
+        }
+    }
+    if max_diff < 1e-7 {
+        let mut mean_out = state.mean;
+        clamp_dimensions(&mut mean_out, min_box_size);
+        let mut cov_out = state.cov;
+        symmetrize8(&mut cov_out);
+        return KalmanState {
+            mean: mean_out,
+            cov: cov_out,
+        };
+    }
+
     let m00 = affine[0][0];
     let m01 = affine[0][1];
     let m10 = affine[1][0];
@@ -327,8 +409,7 @@ pub fn warp_kalman_state(state: &KalmanState, affine: &[[f64; 3]; 2]) -> KalmanS
     }
     mean_new[0] += affine[0][2];
     mean_new[1] += affine[1][2];
-    mean_new[2] = mean_new[2].max(1e-3);
-    mean_new[3] = mean_new[3].max(1e-3);
+    clamp_dimensions(&mut mean_new, min_box_size);
 
     let tp = matmul8(&t_mat, &state.cov);
     let mut cov_new = matmul8_bt(&tp, &t_mat);
@@ -339,11 +420,11 @@ pub fn warp_kalman_state(state: &KalmanState, affine: &[[f64; 3]; 2]) -> KalmanS
     }
 }
 
-pub fn state_to_xyxy(mean: &[f64; 8]) -> [f64; 4] {
+pub fn state_to_xyxy(mean: &[f64; 8], min_box_size: f64) -> [f64; 4] {
     let xc = mean[0];
     let yc = mean[1];
-    let w = mean[2].max(1e-3);
-    let h = mean[3].max(1e-3);
+    let w = mean[2].max(min_box_size);
+    let h = mean[3].max(min_box_size);
     let hw = 0.5 * w;
     let hh = 0.5 * h;
     [xc - hw, yc - hh, xc + hw, yc + hh]

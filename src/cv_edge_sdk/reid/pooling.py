@@ -5,8 +5,11 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
+
+from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -81,20 +84,157 @@ class WeightedQualityPooler:
 
     @staticmethod
     def pool(
-        embeddings: np.ndarray,
+        embeddings: Sequence[np.ndarray] | np.ndarray,
         qualities: Sequence[float] | np.ndarray,
+        *,
+        mode: Literal["linear", "softmax", "quality_weighted", "uniform_mean"] = "linear",
+        gamma: float = 3.0,
+        expected_dim: int | None = None,
+        max_samples: int | None = None,
+        registry: ErrorRegistry | None = None,
     ) -> np.ndarray:
-        """Stateless quality-weighted L2-normalized mean pooling across observations."""
-        embs = np.asarray(embeddings, dtype=np.float32)
-        if embs.ndim != 2 or embs.shape[0] == 0:
-            raise ValueError(f"Expected 2D non-empty embeddings, got shape {embs.shape}")
-        weights = np.asarray(qualities, dtype=np.float64).reshape(-1)
-        if weights.shape[0] != embs.shape[0]:
-            raise ValueError("qualities length must match embeddings rows")
-        weights = np.maximum(1e-6, weights)
-        norm_embs = np.array([_l2_normalize(row) for row in embs], dtype=np.float64)
-        pooled = np.sum(norm_embs * weights[:, None], axis=0)
-        return _l2_normalize(pooled.astype(np.float32))
+        """Stateless L2-normalized pooling (linear, quality-weighted softmax, or uniform mean)."""
+        if mode == "linear":
+            embs = np.asarray(embeddings, dtype=np.float32)
+            if embs.ndim != 2 or embs.shape[0] == 0:
+                raise ValueError(f"Expected 2D non-empty embeddings, got shape {embs.shape}")
+            weights = np.asarray(qualities, dtype=np.float64).reshape(-1)
+            if weights.shape[0] != embs.shape[0]:
+                raise ValueError("qualities length must match embeddings rows")
+            weights = np.maximum(1e-6, weights)
+            norm_embs = np.array([_l2_normalize(row) for row in embs], dtype=np.float64)
+            pooled = np.sum(norm_embs * weights[:, None], axis=0)
+            return _l2_normalize(pooled.astype(np.float32))
+
+        if mode not in ("softmax", "quality_weighted", "uniform_mean"):
+            raise ValueError(f"Unsupported pooling mode: {mode!r}")
+
+        if isinstance(embeddings, np.ndarray):
+            if embeddings.dtype == bool or embeddings.ndim != 2:
+                raise AppError(
+                    "CV_MTMC_001",
+                    f"Expected 2D numeric embeddings, got shape {embeddings.shape}",
+                    registry=registry,
+                )
+            emb_arr = embeddings.astype(np.float64, copy=False)
+        else:
+            if len(embeddings) == 0:
+                raise AppError(
+                    "CV_MTMC_001",
+                    "Cannot pool an empty sequence of embeddings.",
+                    registry=registry,
+                )
+            rows: list[np.ndarray] = []
+            for idx, item in enumerate(embeddings):
+                arr = np.asarray(item)
+                if (
+                    arr.dtype == bool
+                    or arr.ndim != 1
+                    or (expected_dim is not None and arr.shape[0] != expected_dim)
+                ):
+                    raise AppError(
+                        "CV_MTMC_001",
+                        f"Embedding at index {idx} has invalid shape {arr.shape}",
+                        registry=registry,
+                    )
+                rows.append(arr.astype(np.float64, copy=False))
+            emb_arr = np.stack(rows, axis=0)
+
+        n_samples = emb_arr.shape[0]
+        if n_samples == 0 or (expected_dim is not None and emb_arr.shape[1] != expected_dim):
+            raise AppError(
+                "CV_MTMC_001",
+                f"Expected embeddings of shape (N>=1, {expected_dim}), got {emb_arr.shape}",
+                registry=registry,
+            )
+
+        if isinstance(qualities, np.ndarray):
+            qual_raw = qualities
+        elif isinstance(qualities, Sequence) and not isinstance(qualities, (str, bytes)):
+            if any(isinstance(q, (bool, np.bool_)) for q in qualities):
+                raise AppError(
+                    "CV_MTMC_001",
+                    "Qualities must not contain bool values.",
+                    registry=registry,
+                )
+            qual_raw = np.asarray(qualities)
+        else:
+            raise AppError(
+                "CV_MTMC_001",
+                f"Qualities must be a sequence or ndarray, got {type(qualities).__name__}",
+                registry=registry,
+            )
+        if qual_raw.dtype == bool or not np.issubdtype(qual_raw.dtype, np.number):
+            raise AppError(
+                "CV_MTMC_001",
+                f"Qualities must be numeric, got dtype {qual_raw.dtype}",
+                registry=registry,
+            )
+        qual_arr = qual_raw.astype(np.float64, copy=False)
+        if qual_arr.ndim != 1 or qual_arr.shape[0] != n_samples:
+            raise AppError(
+                "CV_MTMC_001",
+                f"Expected {n_samples} scalar quality scores, got shape {qual_arr.shape}",
+                registry=registry,
+            )
+        if not np.isfinite(emb_arr).all():
+            raise AppError(
+                "CV_MTMC_001",
+                "Embeddings contain NaN or Inf values.",
+                registry=registry,
+            )
+        if not np.isfinite(qual_arr).all():
+            raise AppError(
+                "CV_MTMC_001",
+                "Quality scores contain NaN or Inf values.",
+                registry=registry,
+            )
+
+        if max_samples is not None and emb_arr.shape[0] > max_samples:
+            if mode in ("softmax", "quality_weighted"):
+                keep_idx = np.argsort(qual_arr, kind="stable")[-max_samples:]
+                emb_arr = emb_arr[keep_idx]
+                qual_arr = qual_arr[keep_idx]
+            else:
+                emb_arr = emb_arr[-max_samples:]
+                qual_arr = qual_arr[-max_samples:]
+
+        if mode == "uniform_mean":
+            pooled_raw = np.mean(emb_arr, axis=0)
+        else:
+            q_max = float(np.max(qual_arr))
+            exp_weights = np.exp(float(gamma) * (qual_arr - q_max))
+            denom = float(np.sum(exp_weights))
+            if not math.isfinite(denom) or denom <= 0.0:
+                raise AppError(
+                    "CV_MTMC_001",
+                    f"Invalid softmax denominator {denom!r} during embedding pooling.",
+                    registry=registry,
+                )
+            weights_sm = exp_weights / denom
+            pooled_raw = weights_sm @ emb_arr
+
+        if not np.isfinite(pooled_raw).all():
+            raise AppError(
+                "CV_MTMC_001",
+                "Pooled embedding contains NaN or Inf.",
+                registry=registry,
+            )
+        norm = float(np.linalg.norm(pooled_raw))
+        if not math.isfinite(norm) or norm < 1e-6:
+            raise AppError(
+                "CV_MTMC_001",
+                f"Pooled embedding norm {norm!r} is below 1e-6 (zero/canceling vectors).",
+                registry=registry,
+            )
+        unit = (pooled_raw / norm).astype(np.float32)
+        if not np.isfinite(unit).all():
+            raise AppError(
+                "CV_MTMC_001",
+                "Normalized float32 embedding is non-finite.",
+                registry=registry,
+            )
+        return unit
 
     def add_observation(
         self,

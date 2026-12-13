@@ -10,13 +10,21 @@ from typing import Any
 
 import numpy as np
 
-from cv_edge_sdk.inference._preprocess import LetterboxInfo, letterbox_bgr
 from cv_edge_sdk.inference.budget import check_param_budget
 from cv_edge_sdk.inference.runner import normalize_tensor_shape, read_sidecar_meta, sha256_file
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 
 _TRT_LOGGER: Any | None = None
 _TRT_LOGGER_LOCK = threading.Lock()
+
+
+def _is_cuda_oom(exc: BaseException, torch_mod: Any) -> bool:
+    """Detect CUDA out-of-memory exceptions across PyTorch and TensorRT layers."""
+    oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cudaerrormemoryallocation" in msg
 
 
 def get_trt_logger() -> Any:
@@ -60,10 +68,15 @@ class TrtTensorRunner:
         param_cap: int | None = None,
         verify_sha256: bool = True,
         strict_meta: bool = False,
+        use_current_stream: bool = False,
+        trt_mod: Any | None = None,
+        torch_mod: Any | None = None,
+        trt_logger: Any | None = None,
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._path = Path(model_path)
         self._backend_name = backend_name
+        self._use_current_stream = bool(use_current_stream)
         self._registry = registry
         if not self._path.is_file():
             raise AppError(
@@ -74,8 +87,14 @@ class TrtTensorRunner:
             )
 
         try:
-            import tensorrt as trt
-            import torch
+            if trt_mod is None:
+                import tensorrt as trt
+            else:
+                trt = trt_mod
+            if torch_mod is None:
+                import torch
+            else:
+                torch = torch_mod
         except Exception as exc:
             raise AppError(
                 "CV_MODEL_002",
@@ -92,7 +111,7 @@ class TrtTensorRunner:
 
         self._trt = trt
         self._torch = torch
-        self._device = torch.device(device)
+        self._device = torch.device(device) if hasattr(torch, "device") else device
 
         raw_meta = read_sidecar_meta(self._path)
         if strict_meta and not raw_meta:
@@ -126,9 +145,17 @@ class TrtTensorRunner:
                     registry=registry,
                 )
             meta_sm = raw_meta.get("sm_capability")
-            cap = torch.cuda.get_device_capability(self._device)
+            try:
+                cap = torch.cuda.get_device_capability(self._device)
+            except Exception as exc:
+                raise AppError(
+                    "CV_MODEL_001",
+                    f"Failed to query CUDA device capability for {self._device}: {exc}",
+                    registry=registry,
+                ) from exc
             cur_sm = f"sm_{cap[0]}{cap[1]}"
-            if isinstance(meta_sm, str) and meta_sm != cur_sm:
+            cur_sm_dotted = f"{cap[0]}.{cap[1]}"
+            if isinstance(meta_sm, str) and meta_sm not in (cur_sm, cur_sm_dotted):
                 raise AppError(
                     "CV_MODEL_001",
                     f"SM capability mismatch: meta={meta_sm} vs device={cur_sm}",
@@ -144,39 +171,66 @@ class TrtTensorRunner:
                 registry=registry,
             )
 
-        logger = get_trt_logger()
-        runtime = trt.Runtime(logger)
+        logger = trt_logger if trt_logger is not None else get_trt_logger()
         plan_bytes = self._path.read_bytes()
-        engine = runtime.deserialize_cuda_engine(plan_bytes)
-        if engine is None:
-            raise AppError(
-                "CV_MODEL_001",
-                f"Failed to deserialize TensorRT engine: {self._path}",
-                registry=registry,
-            )
-        context = engine.create_execution_context()
-        if context is None:
+        try:
+            runtime = trt.Runtime(logger)
+            engine = runtime.deserialize_cuda_engine(plan_bytes)
+            if engine is None:
+                raise AppError(
+                    "CV_MODEL_001",
+                    f"Failed to deserialize TensorRT engine: {self._path}",
+                    registry=registry,
+                )
+            context = engine.create_execution_context()
+            if context is None:
+                raise AppError(
+                    "CV_MODEL_002",
+                    f"Failed to create TensorRT execution context: {self._path}",
+                    registry=registry,
+                )
+        except AppError:
+            raise
+        except Exception as exc:
+            if _is_cuda_oom(exc, torch):
+                if hasattr(torch.cuda, "empty_cache"):
+                    torch.cuda.empty_cache()
+                raise AppError(
+                    "CV_MODEL_003",
+                    f"CUDA out of memory loading TensorRT engine {self._path}: {exc}",
+                    registry=registry,
+                ) from exc
             raise AppError(
                 "CV_MODEL_002",
-                f"Failed to create TensorRT execution context: {self._path}",
+                f"Failed to initialize TensorRT runner for {self._path}: {exc}",
                 registry=registry,
-            )
+            ) from exc
 
         self._runtime = runtime
         self._engine = engine
         self._context = context
         self._lock = threading.Lock()
-        self._stream = torch.cuda.Stream(device=self._device)
+        self._stream: Any | None = (
+            None if self._use_current_stream else torch.cuda.Stream(device=self._device)
+        )
 
         input_names: list[str] = []
         output_names: list[str] = []
-        for idx in range(engine.num_io_tensors):
-            name = str(engine.get_tensor_name(idx))
-            mode = engine.get_tensor_mode(name)
-            if mode == trt.TensorIOMode.INPUT:
-                input_names.append(name)
-            else:
-                output_names.append(name)
+        if hasattr(engine, "num_io_tensors"):
+            for idx in range(engine.num_io_tensors):
+                name = str(engine.get_tensor_name(idx))
+                mode = engine.get_tensor_mode(name)
+                if mode == trt.TensorIOMode.INPUT:
+                    input_names.append(name)
+                else:
+                    output_names.append(name)
+        else:
+            raw_in = raw_meta.get("input_name")
+            if isinstance(raw_in, str) and raw_in:
+                input_names.append(raw_in)
+            raw_outs = raw_meta.get("output_names")
+            if isinstance(raw_outs, (list, tuple)):
+                output_names.extend(str(name) for name in raw_outs)
 
         if not input_names or not output_names:
             raise AppError(
@@ -188,8 +242,16 @@ class TrtTensorRunner:
         self._input_name = input_names[0]
         self._output_names = tuple(output_names)
         self._output_name = self._output_names[0]
-        self._input_shape = normalize_tensor_shape(engine.get_tensor_shape(self._input_name))
-        self._output_shape = normalize_tensor_shape(engine.get_tensor_shape(self._output_name))
+        if hasattr(engine, "get_tensor_shape"):
+            self._input_shape = normalize_tensor_shape(engine.get_tensor_shape(self._input_name))
+            self._output_shape = normalize_tensor_shape(engine.get_tensor_shape(self._output_name))
+        else:
+            raw_shapes_map = raw_meta.get("input_shapes")
+            opt_dims = raw_shapes_map.get("opt") if isinstance(raw_shapes_map, dict) else None
+            self._input_shape = (
+                normalize_tensor_shape(opt_dims) if isinstance(opt_dims, (list, tuple)) else ()
+            )
+            self._output_shape = ()
 
         raw_imgsz = raw_meta.get("imgsz_hw")
         if isinstance(raw_imgsz, list) and len(raw_imgsz) == 2:
@@ -212,8 +274,14 @@ class TrtTensorRunner:
                 if isinstance(vals, (list, tuple))
             }
 
+        raw_schema = raw_meta.get("schema_version", 1)
+        try:
+            schema_version = int(float(raw_schema)) if raw_schema is not None else 1
+        except (TypeError, ValueError):
+            schema_version = 1
+
         self._meta = EngineMeta(
-            schema_version=int(raw_meta.get("schema_version", 1)),
+            schema_version=schema_version,
             precision=raw_meta.get("precision"),
             trt_version=raw_meta.get("trt_version"),
             sm_capability=raw_meta.get("sm_capability"),
@@ -274,6 +342,8 @@ class TrtTensorRunner:
         }
         if hasattr(trt.DataType, "INT64"):
             mapping[trt.DataType.INT64] = torch.int64
+        if hasattr(trt.DataType, "UINT8"):
+            mapping[trt.DataType.UINT8] = torch.uint8
         return mapping.get(dtype, torch.float32)
 
     def to_device_tensor(self, array: np.ndarray) -> Any:
@@ -287,46 +357,75 @@ class TrtTensorRunner:
         """Copy GPU tensor back to host float32 NumPy array."""
         return np.asarray(tensor.detach().cpu().numpy(), dtype=np.float32)
 
+    def _run_on_stream(self, tensor: Any, stream: Any) -> dict[str, Any]:
+        torch = self._torch
+        trt = self._trt
+        ok_shape = self._context.set_input_shape(self._input_name, tuple(tensor.shape))
+        if ok_shape is False:
+            raise ValueError(
+                f"Failed to set input shape {tuple(tensor.shape)} on tensor {self._input_name!r}"
+            )
+        self._context.set_tensor_address(self._input_name, int(tensor.data_ptr()))
+
+        outputs: dict[str, Any] = {}
+        for out_name in self._output_names:
+            out_shape = tuple(int(d) for d in self._context.get_tensor_shape(out_name))
+            out_dtype = self._trt_dtype_to_torch(
+                torch, trt, self._engine.get_tensor_dtype(out_name)
+            )
+            out_buf = torch.empty(out_shape, dtype=out_dtype, device=self._device)
+            self._context.set_tensor_address(out_name, int(out_buf.data_ptr()))
+            outputs[out_name] = out_buf
+
+        ok = self._context.execute_async_v3(stream_handle=int(stream.cuda_stream))
+        if not ok:
+            raise AppError(
+                "CV_MODEL_002",
+                f"TensorRT execute_async_v3 failed for {self._path}",
+                registry=self._registry,
+            )
+        stream.synchronize()
+        return outputs
+
     def infer_gpu_tensors(self, input_tensor: Any) -> dict[str, Any]:
         """Execute TensorRT inference directly on GPU tensors with zero D2H copy."""
         torch = self._torch
         trt = self._trt
-        tensor = input_tensor.to(device=self._device)
-        if not tensor.is_contiguous():
-            tensor = tensor.contiguous()
+        try:
+            tensor = input_tensor
+            tensor_device = getattr(tensor, "device", None)
+            if tensor_device is None or tensor_device != self._device:
+                tensor = tensor.to(device=self._device)
+            if not tensor.is_contiguous():
+                tensor = tensor.contiguous()
 
-        target_dtype = self._trt_dtype_to_torch(
-            torch, trt, self._engine.get_tensor_dtype(self._input_name)
-        )
-        if tensor.dtype != target_dtype:
-            tensor = tensor.to(dtype=target_dtype)
+            target_dtype = self._trt_dtype_to_torch(
+                torch, trt, self._engine.get_tensor_dtype(self._input_name)
+            )
+            if tensor.dtype != target_dtype:
+                tensor = tensor.to(dtype=target_dtype)
 
-        caller_stream = torch.cuda.current_stream(self._device)
-        with self._lock, torch.cuda.stream(self._stream):
-            if caller_stream != self._stream:
-                self._stream.wait_stream(caller_stream)
-            self._context.set_input_shape(self._input_name, tuple(tensor.shape))
-            self._context.set_tensor_address(self._input_name, int(tensor.data_ptr()))
+            caller_stream = torch.cuda.current_stream(self._device)
+            if self._use_current_stream or self._stream is None:
+                with self._lock:
+                    return self._run_on_stream(tensor, caller_stream)
 
-            outputs: dict[str, Any] = {}
-            for out_name in self._output_names:
-                out_shape = tuple(int(d) for d in self._context.get_tensor_shape(out_name))
-                out_dtype = self._trt_dtype_to_torch(
-                    torch, trt, self._engine.get_tensor_dtype(out_name)
-                )
-                out_buf = torch.empty(out_shape, dtype=out_dtype, device=self._device)
-                self._context.set_tensor_address(out_name, int(out_buf.data_ptr()))
-                outputs[out_name] = out_buf
-
-            ok = self._context.execute_async_v3(int(self._stream.cuda_stream))
-            if not ok:
+            with self._lock, torch.cuda.stream(self._stream):
+                if caller_stream != self._stream:
+                    self._stream.wait_stream(caller_stream)
+                return self._run_on_stream(tensor, self._stream)
+        except AppError:
+            raise
+        except Exception as exc:
+            if _is_cuda_oom(exc, torch):
+                if hasattr(torch.cuda, "empty_cache"):
+                    torch.cuda.empty_cache()
                 raise AppError(
-                    "CV_MODEL_002",
-                    f"TensorRT execute_async_v3 failed for {self._path}",
+                    "CV_MODEL_003",
+                    f"CUDA out of memory during TensorRT inference: {exc}",
                     registry=self._registry,
-                )
-            self._stream.synchronize()
-            return outputs
+                ) from exc
+            raise
 
     def infer(self, batch: np.ndarray) -> np.ndarray:
         arr = np.ascontiguousarray(batch, dtype=np.float32)
@@ -402,6 +501,8 @@ class TrtTensorRunner:
 
         torch = self._torch
         from torchvision.ops import batched_nms
+
+        from cv_edge_sdk.inference._preprocess import LetterboxInfo, letterbox_bgr
 
         padded_list: list[np.ndarray] = []
         infos: list[LetterboxInfo] = []

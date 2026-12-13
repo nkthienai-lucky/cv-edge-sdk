@@ -195,6 +195,24 @@ def test_sqlite_wal_memory_and_multithread_stress(tmp_path: Path) -> None:
         assert wal_db.fetchone("SELECT COUNT(*) FROM events") == (240,)
 
 
+def test_sqlite_wal_row_factory_and_connection_lock(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "rows.db"
+    with SQLiteWalConnection(db_file, row_factory=sqlite3.Row) as wal_db:
+        assert isinstance(wal_db.connection, sqlite3.Connection)
+        with wal_db.lock:
+            wal_db.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)")
+            wal_db.execute("INSERT INTO items VALUES (?, ?)", (7, "cam-a"))
+            row = wal_db.execute("SELECT id, name FROM items WHERE id = ?", (7,)).fetchone()
+            rows = wal_db.fetchall("SELECT id, name FROM items WHERE id = ?", (7,))
+        assert isinstance(row, sqlite3.Row)
+        assert row["id"] == 7
+        assert row["name"] == "cam-a"
+        assert isinstance(rows[0], sqlite3.Row)
+        assert rows[0]["name"] == "cam-a"
+
+
 def test_live_frame_hub_pubsub_and_wait() -> None:
     hub = LiveFrameHub()
     assert hub.snapshot() == (0, None)

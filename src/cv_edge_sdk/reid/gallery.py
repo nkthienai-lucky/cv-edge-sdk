@@ -70,6 +70,7 @@ class VectorGalleryProtocol(Protocol):
         top_k: int = 10,
         class_label: str | None = None,
         allowed_classes: Sequence[str] | None = None,
+        allowed_camera_ids: Sequence[str] | None = None,
         exclude_camera_id: str | None = None,
         exclude_uids: Sequence[str] | None = None,
         min_t_ms: int | None = None,
@@ -83,6 +84,8 @@ class VectorGalleryProtocol(Protocol):
     def delete_by_uids(self, uids: Sequence[str]) -> int: ...
 
     def evict_older_than(self, cutoff_ms: int) -> int: ...
+
+    def clear(self) -> None: ...
 
 
 def validate_and_normalize_embedding(
@@ -273,6 +276,7 @@ class PythonVectorGallery:
         top_k: int = 10,
         class_label: str | None = None,
         allowed_classes: Sequence[str] | None = None,
+        allowed_camera_ids: Sequence[str] | None = None,
         exclude_camera_id: str | None = None,
         exclude_uids: Sequence[str] | None = None,
         min_t_ms: int | None = None,
@@ -287,11 +291,14 @@ class PythonVectorGallery:
             return []
 
         allowed_set = set(allowed_classes) if allowed_classes is not None else None
+        allowed_cam_set = set(allowed_camera_ids) if allowed_camera_ids is not None else None
         excluded_uid_set = set(exclude_uids) if exclude_uids is not None else set()
 
         hits: list[GalleryHit] = []
         for entry in self._entries.values():
             if entry.uid in excluded_uid_set:
+                continue
+            if allowed_cam_set is not None and entry.camera_id not in allowed_cam_set:
                 continue
             if exclude_camera_id is not None and entry.camera_id == exclude_camera_id:
                 continue
@@ -360,6 +367,10 @@ class PythonVectorGallery:
         for uid in to_remove:
             self._remove_entry(uid)
         return len(to_remove)
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._exact_index.clear()
 
 
 def _load_rust_gallery_cls() -> Any | None:
@@ -514,6 +525,7 @@ class VectorGallery:
         top_k: int = 10,
         class_label: str | None = None,
         allowed_classes: Sequence[str] | None = None,
+        allowed_camera_ids: Sequence[str] | None = None,
         exclude_camera_id: str | None = None,
         exclude_uids: Sequence[str] | None = None,
         min_t_ms: int | None = None,
@@ -528,6 +540,7 @@ class VectorGallery:
                     top_k=top_k,
                     class_label=class_label,
                     allowed_classes=allowed_classes,
+                    allowed_camera_ids=allowed_camera_ids,
                     exclude_camera_id=exclude_camera_id,
                     exclude_uids=exclude_uids,
                     min_t_ms=min_t_ms,
@@ -549,6 +562,7 @@ class VectorGallery:
                 max_t_ms,
                 float(min_sim),
                 (float(part_vis_q[0]), float(part_vis_q[1])),
+                list(allowed_camera_ids) if allowed_camera_ids is not None else None,
             )
         except (ValueError, TypeError) as exc:
             raise AppError("CV_MTMC_001", str(exc), registry=self._registry) from exc
@@ -575,3 +589,6 @@ class VectorGallery:
 
     def evict_older_than(self, cutoff_ms: int) -> int:
         return int(self._impl.evict_older_than(int(cutoff_ms)))
+
+    def clear(self) -> None:
+        self._impl.clear()
