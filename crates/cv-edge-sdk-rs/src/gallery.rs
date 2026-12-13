@@ -72,12 +72,39 @@ fn part_aware_cosine_sim(
     part_vis_q: (f64, f64),
     part_vis_p: (f64, f64),
     occ_threshold: f64,
+    tri_part: bool,
 ) -> f64 {
     let full_dot = dot_f32_as_f64(q, p);
     if part_vis_q.0.min(part_vis_q.1) >= occ_threshold
         && part_vis_p.0.min(part_vis_p.1) >= occ_threshold
     {
         return full_dot.clamp(-1.0, 1.0);
+    }
+
+    if tri_part {
+        if q.len() < 512 {
+            return full_dot.clamp(-1.0, 1.0);
+        }
+        let v_up = part_vis_q.0.min(part_vis_p.0);
+        let v_lo = part_vis_q.1.min(part_vis_p.1);
+        let w_u = if v_up >= occ_threshold { 1.0 } else { 0.15 };
+        let w_l = if v_lo >= occ_threshold { 1.0 } else { 0.15 };
+        let g = dot_f32_as_f64(&q[..256], &p[..256]);
+        let u = dot_f32_as_f64(&q[256..384], &p[256..384]);
+        let l = dot_f32_as_f64(&q[384..512], &p[384..512]);
+        let nq = (dot_f32_as_f64(&q[..256], &q[..256])
+            + w_u * w_u * dot_f32_as_f64(&q[256..384], &q[256..384])
+            + w_l * w_l * dot_f32_as_f64(&q[384..512], &q[384..512]))
+        .sqrt();
+        let np = (dot_f32_as_f64(&p[..256], &p[..256])
+            + w_u * w_u * dot_f32_as_f64(&p[256..384], &p[256..384])
+            + w_l * w_l * dot_f32_as_f64(&p[384..512], &p[384..512]))
+        .sqrt();
+        let denom = nq * np;
+        if denom <= 1e-12 {
+            return 0.0;
+        }
+        return ((g + w_u * w_u * u + w_l * w_l * l) / denom).clamp(-1.0, 1.0);
     }
 
     let mid = q.len() / 2;
@@ -128,6 +155,7 @@ fn part_aware_cosine_sim(
 pub struct RustVectorGallery {
     dim: usize,
     max_entries: Option<usize>,
+    tri_part: bool,
     next_seq: u64,
     entries: HashMap<String, GalleryEntry>,
     lru_order: BTreeMap<u64, String>,
@@ -135,7 +163,7 @@ pub struct RustVectorGallery {
 }
 
 impl RustVectorGallery {
-    pub fn new(dim: usize, max_entries: Option<usize>) -> Result<Self, String> {
+    pub fn new(dim: usize, max_entries: Option<usize>, part_layout: &str) -> Result<Self, String> {
         if dim == 0 {
             return Err("dim must be positive".to_string());
         }
@@ -144,9 +172,19 @@ impl RustVectorGallery {
                 return Err("max_entries must be positive".to_string());
             }
         }
+        let tri_part = match part_layout {
+            "half_split" => false,
+            "tri_part_256_128_128" => true,
+            other => {
+                return Err(format!(
+                    "Unsupported part_layout '{other}'; expected 'half_split' or 'tri_part_256_128_128'"
+                ));
+            }
+        };
         Ok(Self {
             dim,
             max_entries,
+            tri_part,
             next_seq: 1,
             entries: HashMap::new(),
             lru_order: BTreeMap::new(),
@@ -339,10 +377,23 @@ impl RustVectorGallery {
                 }
             }
 
-            let mut sim =
-                part_aware_cosine_sim(&q_norm, &entry.emb, part_vis_q, entry.part_vis, 0.40);
+            let mut sim = part_aware_cosine_sim(
+                &q_norm,
+                &entry.emb,
+                part_vis_q,
+                entry.part_vis,
+                0.40,
+                self.tri_part,
+            );
             if let Some(ref alt) = entry.alt_emb {
-                let alt_sim = part_aware_cosine_sim(&q_norm, alt, part_vis_q, entry.part_vis, 0.40);
+                let alt_sim = part_aware_cosine_sim(
+                    &q_norm,
+                    alt,
+                    part_vis_q,
+                    entry.part_vis,
+                    0.40,
+                    self.tri_part,
+                );
                 if alt_sim > sim {
                     sim = alt_sim;
                 }
@@ -420,7 +471,7 @@ mod tests {
 
     #[test]
     fn test_gallery_lru_and_exact_index() {
-        let mut g = RustVectorGallery::new(4, Some(2)).unwrap();
+        let mut g = RustVectorGallery::new(4, Some(2), "half_split").unwrap();
         g.upsert(
             "u1".into(),
             "g1".into(),

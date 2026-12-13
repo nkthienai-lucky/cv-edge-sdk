@@ -102,6 +102,23 @@ fn dict_get_usize(d: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<
     }
 }
 
+fn dict_get_opt_usize(
+    d: &Bound<'_, PyDict>,
+    key: &str,
+    default: Option<usize>,
+) -> PyResult<Option<usize>> {
+    match d.get_item(key)? {
+        Some(v) if v.is_none() => Ok(None),
+        Some(v) => {
+            if v.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(format!("{key}: bool not allowed")));
+            }
+            Ok(Some(v.extract()?))
+        }
+        None => Ok(default),
+    }
+}
+
 fn dict_get_bool(d: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<bool> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => v.extract(),
@@ -162,6 +179,40 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         Some(v) if !v.is_none() => v.extract::<String>()? != "raise",
         _ => def.degenerate_skip,
     };
+    let half_expand = match d.get_item("biou_expand_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "half",
+        _ => def.half_expand,
+    };
+    let perspective_norm_foot = match d.get_item("perspective_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "norm_foot",
+        _ => def.perspective_norm_foot,
+    };
+    let p2_per_class_deferred = match d.get_item("stage_order_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "p2_per_class_deferred",
+        _ => def.p2_per_class_deferred,
+    };
+    let direction_obs_anchor = match d.get_item("direction_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "obs_anchor",
+        _ => def.direction_obs_anchor,
+    };
+    let oru_obs_anchor_interp = match d.get_item("oru_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "obs_anchor_interp",
+        _ => def.oru_obs_anchor_interp,
+    };
+    let dedup_rank_hits_age_conf = match d.get_item("dedup_rank_mode")? {
+        Some(v) if !v.is_none() => v.extract::<String>()? == "hits_age_conf",
+        _ => def.dedup_rank_hits_age_conf,
+    };
+    let lost_pos_vel_damping_min_tsu = dict_get_opt_usize(
+        d,
+        "lost_pos_vel_damping_min_tsu",
+        def.lost_pos_vel_damping_min_tsu,
+    )?;
+    let stage4_tentative_low_biou = dict_get_opt_f64(
+        d,
+        "stage4_tentative_low_biou",
+        def.stage4_tentative_low_biou,
+    )?;
 
     Ok(TrackerConfig {
         high_conf: dict_get_f64(d, "high_conf", def.high_conf)?,
@@ -221,22 +272,28 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         )?,
         degenerate_skip,
         perspective_enabled: dict_get_bool(d, "perspective_enabled", def.perspective_enabled)?,
+        perspective_norm_foot,
         y_horizon: dict_get_f64(d, "y_horizon", def.y_horizon)?,
         y_near: dict_get_f64(d, "y_near", def.y_near)?,
         ocm_weight: dict_get_f64(d, "ocm_weight", def.ocm_weight)?,
         lost_vel_damping: dict_get_f64(d, "lost_vel_damping", def.lost_vel_damping)?,
+        lost_pos_vel_damping_min_tsu,
         enable_oru: dict_get_bool(d, "enable_oru", def.enable_oru)?,
+        oru_obs_anchor_interp,
         direction_gate_enabled: dict_get_bool(
             d,
             "direction_gate_enabled",
             def.direction_gate_enabled,
         )?,
+        direction_obs_anchor,
         min_direction_speed_px: dict_get_f64(
             d,
             "min_direction_speed_px",
             def.min_direction_speed_px,
         )?,
         cos_thres: dict_get_f64(d, "cos_thres", def.cos_thres)?,
+        half_expand,
+        p2_per_class_deferred,
         cross_class_matching: dict_get_bool(
             d,
             "cross_class_matching",
@@ -259,6 +316,7 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         )?,
         min_biou_low,
         tentative_beta,
+        stage4_tentative_low_biou,
         occlusion_strict_gt: dict_get_bool(d, "occlusion_strict_gt", def.occlusion_strict_gt)?,
         closed_track_confirmed_stats: dict_get_bool(
             d,
@@ -271,6 +329,21 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
             def.min_lost_buffer_frames,
         )?,
         per_class_order: dict_get_bool(d, "per_class_order", def.per_class_order)?,
+        clip_predicted_boxes: dict_get_bool(
+            d,
+            "clip_predicted_boxes",
+            def.clip_predicted_boxes,
+        )?,
+        match_high_uses_activation_floor: dict_get_bool(
+            d,
+            "match_high_uses_activation_floor",
+            def.match_high_uses_activation_floor,
+        )?,
+        class_vote_decay: dict_get_f64(d, "class_vote_decay", def.class_vote_decay)?,
+        dedup_before_spawn: dict_get_bool(d, "dedup_before_spawn", def.dedup_before_spawn)?,
+        dedup_active_only: dict_get_bool(d, "dedup_active_only", def.dedup_active_only)?,
+        dedup_rank_hits_age_conf,
+        spawn_nested_guard: dict_get_bool(d, "spawn_nested_guard", def.spawn_nested_guard)?,
         spawn_overlap_iou_max: dict_get_f64(
             d,
             "spawn_overlap_iou_max",
@@ -488,9 +561,10 @@ pub struct PyRustVectorGallery {
 #[pymethods]
 impl PyRustVectorGallery {
     #[new]
-    #[pyo3(signature = (dim=512, max_entries=None))]
-    fn new(dim: usize, max_entries: Option<usize>) -> PyResult<Self> {
-        let inner = RustVectorGallery::new(dim, max_entries).map_err(PyValueError::new_err)?;
+    #[pyo3(signature = (dim=512, max_entries=None, part_layout="half_split"))]
+    fn new(dim: usize, max_entries: Option<usize>, part_layout: &str) -> PyResult<Self> {
+        let inner = RustVectorGallery::new(dim, max_entries, part_layout)
+            .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
     }
 

@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import numpy as np
 
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
-from cv_edge_sdk.reid.pooling import part_aware_cosine_sim
+from cv_edge_sdk.reid.pooling import PartLayout, part_aware_cosine_sim, validate_part_layout
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +157,7 @@ class PythonVectorGallery:
         *,
         dim: int = 512,
         max_entries: int | None = None,
+        part_layout: PartLayout = "half_split",
         registry: ErrorRegistry | None = None,
     ) -> None:
         if dim <= 0:
@@ -165,6 +166,7 @@ class PythonVectorGallery:
             raise ValueError(f"max_entries must be positive, got {max_entries}")
         self._dim = int(dim)
         self._max_entries = int(max_entries) if max_entries is not None else None
+        self._part_layout: PartLayout = validate_part_layout(part_layout)
         self._registry = registry
         self._entries: OrderedDict[str, _GalleryEntry] = OrderedDict()
         self._exact_index: dict[str, set[str]] = {}
@@ -316,6 +318,7 @@ class PythonVectorGallery:
                 entry.emb,
                 part_vis_q=part_vis_q,
                 part_vis_p=entry.part_vis,
+                part_layout=self._part_layout,
             )
             if entry.alt_emb is not None:
                 alt_sim = part_aware_cosine_sim(
@@ -323,6 +326,7 @@ class PythonVectorGallery:
                     entry.alt_emb,
                     part_vis_q=part_vis_q,
                     part_vis_p=entry.part_vis,
+                    part_layout=self._part_layout,
                 )
                 if alt_sim > sim:
                     sim = alt_sim
@@ -390,10 +394,12 @@ class VectorGallery:
         *,
         dim: int = 512,
         max_entries: int | None = None,
+        part_layout: PartLayout = "half_split",
         backend: Literal["auto", "rust", "python"] = "auto",
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._dim = int(dim)
+        self._part_layout: PartLayout = validate_part_layout(part_layout)
         self._registry = registry
         rust_cls = None if backend == "python" else _load_rust_gallery_cls()
         if backend == "rust" and rust_cls is None:
@@ -403,11 +409,14 @@ class VectorGallery:
 
         if rust_cls is not None:
             self._backend_name = "rust"
-            self._impl: Any = rust_cls(self._dim, max_entries)
+            self._impl: Any = rust_cls(self._dim, max_entries, self._part_layout)
         else:
             self._backend_name = "python"
             self._impl = PythonVectorGallery(
-                dim=self._dim, max_entries=max_entries, registry=registry
+                dim=self._dim,
+                max_entries=max_entries,
+                part_layout=self._part_layout,
+                registry=registry,
             )
 
     @property

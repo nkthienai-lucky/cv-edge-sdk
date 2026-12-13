@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+
+_LARGE_SIDE_THRESHOLD = 1e150
 
 
 def _to_boxes_array(boxes: Sequence[tuple[float, float, float, float]] | np.ndarray) -> np.ndarray:
@@ -19,11 +22,17 @@ def _to_boxes_array(boxes: Sequence[tuple[float, float, float, float]] | np.ndar
     return np.asarray(boxes, dtype=np.float64).reshape((-1, 4))
 
 
-def _expand_boxes(boxes: np.ndarray, betas: np.ndarray) -> np.ndarray:
+def _expand_boxes(
+    boxes: np.ndarray,
+    betas: np.ndarray,
+    *,
+    expand_mode: Literal["full", "half"] = "full",
+) -> np.ndarray:
     w = np.maximum(0.0, boxes[:, 2] - boxes[:, 0])
     h = np.maximum(0.0, boxes[:, 3] - boxes[:, 1])
-    dx = betas * w
-    dy = betas * h
+    factor = 0.5 if expand_mode == "half" else 1.0
+    dx = factor * betas * w
+    dy = factor * betas * h
     return np.stack(
         [boxes[:, 0] - dx, boxes[:, 1] - dy, boxes[:, 2] + dx, boxes[:, 3] + dy], axis=1
     )
@@ -36,6 +45,7 @@ def compute_biou_matrix(
     *,
     beta_a: Sequence[float] | np.ndarray | None = None,
     beta_b: Sequence[float] | np.ndarray | None = None,
+    expand_mode: Literal["full", "half"] = "full",
 ) -> np.ndarray:
     """Compute pairwise Buffered IoU (C-BIoU) matrix with scalar or per-box buffers."""
     a = _to_boxes_array(boxes_a)
@@ -55,8 +65,18 @@ def compute_biou_matrix(
         else np.full((n_b,), float(beta), dtype=np.float64)
     )
 
-    ea = _expand_boxes(a, ba)
-    eb = _expand_boxes(b, bb)
+    # Guard against float64 area overflow on extreme coordinate scales (>1e150)
+    max_abs = max(
+        float(np.max(np.abs(a))) if n_a > 0 else 0.0,
+        float(np.max(np.abs(b))) if n_b > 0 else 0.0,
+    )
+    if max_abs > _LARGE_SIDE_THRESHOLD:
+        scale = max_abs / 1e6
+        a = a / scale
+        b = b / scale
+
+    ea = _expand_boxes(a, ba, expand_mode=expand_mode)
+    eb = _expand_boxes(b, bb, expand_mode=expand_mode)
 
     xx1 = np.maximum(ea[:, None, 0], eb[None, :, 0])
     yy1 = np.maximum(ea[:, None, 1], eb[None, :, 1])
