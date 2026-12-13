@@ -2,7 +2,7 @@
 
 **Shared Thin Edge Computer Vision SDK (Python Core + Optional Rust PyO3 Acceleration) cho hệ sinh thái `AI-Engineer-CV`**
 
-> **Trạng thái:** **`M1 Complete + M3 SDK Prep Ready`** (đã hoàn tất M1 Core SDK + Rust `cv_edge_sdk_rs` và hoàn thiện phần tương thích P1/M3 + parity tại `0254a15`; còn bước retrofit P2/P1)  
+> **Trạng thái:** **`M2 Complete (P2 Retrofitted) + M3 SDK Prep Ready`** (đã hoàn tất M1 Core SDK + M2a P2 Compat [`8dc2563`](https://github.com/nkthienai-lucky/cv-edge-sdk/commit/8dc2563e3f259bb7574b21d0a7cbcdbe38f6c8a9) + Retrofit hoàn chỉnh P2 `smart-traffic-vn` tại [`32a34a0`](https://github.com/nkthienai-lucky/smart-traffic-vn/commit/32a34a0ff481fb5623740a4b43c0e46a10ed0b72) + M3 P1 SDK Prep tại `0254a15`; còn bước retrofit P1)  
 > Thư viện dùng chung cho [**Project 1 (`edge-mtmc-tracker`)**](https://github.com/nkthienai-lucky/edge-mtmc-tracker) và [**Project 2 (`smart-traffic-vn`)**](https://github.com/nkthienai-lucky/smart-traffic-vn), đồng thời làm nền tảng cho **Project 3 (`open-vocab-video-analytics`)** và **Project 4 (`bev-3d-perception`)** trong [`AI-Engineer-CV-Roadmap`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap).
 
 ---
