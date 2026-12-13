@@ -210,8 +210,9 @@ class TrtTensorRunner:
         self._engine = engine
         self._context = context
         self._lock = threading.Lock()
+        cuda_mod: Any = torch.cuda
         self._stream: Any | None = (
-            None if self._use_current_stream else torch.cuda.Stream(device=self._device)
+            None if self._use_current_stream else cuda_mod.Stream(device=self._device)
         )
 
         input_names: list[str] = []

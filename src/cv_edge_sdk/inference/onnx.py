@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,9 @@ class OnnxTensorRunner:
         try:
             import onnxruntime as ort
 
+            if use_cuda and hasattr(ort, "preload_dlls"):
+                with contextlib.suppress(Exception):
+                    ort.preload_dlls()
             providers = (
                 ["CUDAExecutionProvider", "CPUExecutionProvider"]
                 if use_cuda
