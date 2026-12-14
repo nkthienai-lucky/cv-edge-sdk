@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cv-edge-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared thin Edge CV SDK (observability, inference, ingest, tracking, reid, export, runtime)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -84,6 +84,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/cv_edge_sdk/inference/trt.py" = ["TID251"]
+"src/cv_edge_sdk/inference/multi_tensor.py" = ["TID251"]
 "src/cv_edge_sdk/export/trt_builder.py" = ["TID251"]
 "src/cv_edge_sdk/reid/qdrant_gallery.py" = ["TID251"]
 

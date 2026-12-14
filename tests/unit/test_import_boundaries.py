@@ -15,6 +15,7 @@ QDRANT_ISOLATED_MODULES = {"qdrant_client"}
 
 GPU_ALLOWED_FILES = {
     "src/cv_edge_sdk/inference/trt.py",
+    "src/cv_edge_sdk/inference/multi_tensor.py",
     "src/cv_edge_sdk/export/trt_builder.py",
 }
 QDRANT_ALLOWED_FILES = {

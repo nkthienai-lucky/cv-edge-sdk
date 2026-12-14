@@ -2,8 +2,8 @@
 
 **Shared Thin Edge Computer Vision SDK (Python Core + Optional Rust PyO3 Acceleration) cho hệ sinh thái `AI-Engineer-CV`**
 
-> **Trạng thái:** **`All Milestones M0–M3 Complete (P1 & P2 Retrofitted)`** (M1 Core SDK + M2 P2 Compat [`8dc2563`](https://github.com/nkthienai-lucky/cv-edge-sdk/commit/8dc2563e3f259bb7574b21d0a7cbcdbe38f6c8a9) / [`smart-traffic-vn@32a34a0`](https://github.com/nkthienai-lucky/smart-traffic-vn/commit/32a34a0ff481fb5623740a4b43c0e46a10ed0b72) + M3 P1 Prep [`9ce4811`](https://github.com/nkthienai-lucky/cv-edge-sdk/commit/9ce48116d0944df39d9010848c83484178b58256) / [`edge-mtmc-tracker@aa2fc02`](https://github.com/nkthienai-lucky/edge-mtmc-tracker/commit/aa2fc02283d2ff1f77cb24a278a1d2a758720bad))  
-> Thư viện dùng chung cho [**Project 1 (`edge-mtmc-tracker`)**](https://github.com/nkthienai-lucky/edge-mtmc-tracker) và [**Project 2 (`smart-traffic-vn`)**](https://github.com/nkthienai-lucky/smart-traffic-vn), đồng thời làm nền tảng cho **Project 3 (`open-vocab-video-analytics`)** và **Project 4 (`bev-3d-perception`)** trong [`AI-Engineer-CV-Roadmap`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap).
+> **Trạng thái:** **`v0.2.0 Release (M0–M3 Complete + P3 Shared Extractions)`** (`CV_VRAM_001/002`, `PrometheusMetricsBuilder`, `NvmlGpuProbe`/`StaticGpuProbe`, `VramBudgetGovernor`, `MultiTensorRunner` ONNX/TRT; `50` CPU unit + `1` GPU test + `3` Rust tests PASS)  
+> Thư viện dùng chung cho [**Project 1 (`edge-mtmc-tracker`)**](https://github.com/nkthienai-lucky/edge-mtmc-tracker), [**Project 2 (`smart-traffic-vn`)**](https://github.com/nkthienai-lucky/smart-traffic-vn), và [**Project 3 (`open-vocab-video-analytics`)**](https://github.com/nkthienai-lucky/open-vocab-video-analytics), đồng thời làm nền tảng cho **Project 4 (`bev-3d-perception`)** trong [`AI-Engineer-CV-Roadmap`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap).
 
 ---
 
@@ -21,13 +21,13 @@ flowchart LR
     end
 
     subgraph SDK["cv-edge-sdk (Pure Python Core — hatchling)"]
-        OBS["observability (ErrorRegistry + StructuredLogger)"]
-        INF["inference (TensorRunner: ORT / OpenVINO / TRT + Budget)"]
+        OBS["observability (ErrorRegistry + StructuredLogger + PrometheusMetricsBuilder)"]
+        INF["inference (TensorRunner + MultiTensorRunner: ORT / OpenVINO / TRT + Budget)"]
         ING["ingest (VideoSourceProtocol + NVDEC/OpenCV + MotionGate)"]
         TRK["tracking (UnifiedTracker: C-BIoU + NSA + CMC + Perspective + OC-SORT/ORU)"]
         REID["reid (LazyQualityGate + Pooler + CameraTopology + VectorGallery)"]
         EXP["export (PrecisionGate CV_MODEL_004 + TRT / OpenVINO IR)"]
-        RT["runtime (SQLiteWalConnection + LiveFrameHub)"]
+        RT["runtime (SQLiteWalConnection + LiveFrameHub + NvmlGpuProbe + VramBudgetGovernor)"]
     end
 
     subgraph RUST["Optional Acceleration Crate (crates/cv-edge-sdk-rs — maturin)"]

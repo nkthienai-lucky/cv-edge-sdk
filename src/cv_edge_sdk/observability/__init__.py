@@ -13,6 +13,12 @@ from cv_edge_sdk.observability.logging import (
     get_logger,
     scrub_secrets,
 )
+from cv_edge_sdk.observability.prometheus import (
+    PrometheusMetricsBuilder,
+    PromMetricType,
+    escape_prom_label,
+    format_prom_metric,
+)
 
 __all__ = [
     "AppError",
@@ -20,8 +26,12 @@ __all__ = [
     "DEFAULT_ERROR_REGISTRY",
     "ErrorMeta",
     "ErrorRegistry",
+    "PromMetricType",
+    "PrometheusMetricsBuilder",
     "Severity",
     "StructuredLogger",
+    "escape_prom_label",
+    "format_prom_metric",
     "get_logger",
     "scrub_secrets",
 ]
