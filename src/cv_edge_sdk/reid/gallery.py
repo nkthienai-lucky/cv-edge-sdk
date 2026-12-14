@@ -431,13 +431,15 @@ class VectorGallery:
         return int(len(self._impl))
 
     @staticmethod
-    def _to_float_list(vec: np.ndarray | Sequence[float]) -> list[float]:
+    def _to_rust_vec(vec: np.ndarray | Sequence[float]) -> np.ndarray | list[float]:
         if isinstance(vec, np.ndarray):
             if vec.dtype == np.bool_:
                 raise ValueError("CV_MTMC_001: embedding must not be boolean")
             if vec.ndim != 1:
                 raise ValueError(f"CV_MTMC_001: embedding must be 1-D, got shape {vec.shape}")
-            return [float(x) for x in vec.tolist()]
+            if vec.dtype in (np.float32, np.float64):
+                return np.ascontiguousarray(vec)
+            return np.ascontiguousarray(vec, dtype=np.float32)
         if isinstance(vec, (str, bytes)):
             raise ValueError("CV_MTMC_001: embedding must be a numeric 1-D sequence")
         out: list[float] = []
@@ -477,8 +479,8 @@ class VectorGallery:
             return
 
         try:
-            emb_list = self._to_float_list(emb)
-            alt_list = self._to_float_list(alt_emb) if alt_emb is not None else None
+            emb_vec = self._to_rust_vec(emb)
+            alt_vec = self._to_rust_vec(alt_emb) if alt_emb is not None else None
             self._impl.upsert(
                 uid,
                 global_id,
@@ -486,8 +488,8 @@ class VectorGallery:
                 class_label,
                 int(t_start_ms),
                 int(t_end_ms),
-                emb_list,
-                alt_list,
+                emb_vec,
+                alt_vec,
                 (float(part_vis[0]), float(part_vis[1])),
                 exact_key,
             )
@@ -559,9 +561,9 @@ class VectorGallery:
                 )
             )
         try:
-            q_list = self._to_float_list(query_emb)
+            q_vec = self._to_rust_vec(query_emb)
             rows = self._impl.search(
-                q_list,
+                q_vec,
                 int(top_k),
                 class_label,
                 list(allowed_classes) if allowed_classes is not None else None,

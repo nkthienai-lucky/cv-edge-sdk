@@ -219,7 +219,7 @@ class _FakeTrtMod:
 
 
 def test_version_and_core_vram_error_codes() -> None:
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.2.1"
     assert "CV_VRAM_001" in DEFAULT_ERROR_REGISTRY
     assert "CV_VRAM_002" in DEFAULT_ERROR_REGISTRY
     assert DEFAULT_ERROR_REGISTRY.require("CV_VRAM_001").http_status == 503

@@ -57,12 +57,76 @@ fn validate_and_normalize(vec: &[f64], dim: usize, name: &str) -> Result<Vec<f32
 }
 
 #[inline]
-fn dot_f32_as_f64(a: &[f32], b: &[f32]) -> f64 {
-    let mut s = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        s += (x as f64) * (y as f64);
+fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f64 {
+    let len = a.len().min(b.len());
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let chunks = len / 4;
+    for i in 0..chunks {
+        let base = i * 4;
+        s0 += (a[base] as f64) * (b[base] as f64);
+        s1 += (a[base + 1] as f64) * (b[base + 1] as f64);
+        s2 += (a[base + 2] as f64) * (b[base + 2] as f64);
+        s3 += (a[base + 3] as f64) * (b[base + 3] as f64);
     }
-    s
+    let mut total = (s0 + s1) + (s2 + s3);
+    for idx in (chunks * 4)..len {
+        total += (a[idx] as f64) * (b[idx] as f64);
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f64 {
+    use std::arch::x86_64::*;
+
+    let len = a.len().min(b.len());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0_usize;
+    while i + 16 <= len {
+        // SAFETY: i + 16 <= len guarantees both slices have 16 readable f32 elements.
+        let va0 = unsafe { _mm256_loadu_ps(a.as_ptr().add(i)) };
+        let vb0 = unsafe { _mm256_loadu_ps(b.as_ptr().add(i)) };
+        acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+
+        let va1 = unsafe { _mm256_loadu_ps(a.as_ptr().add(i + 8)) };
+        let vb1 = unsafe { _mm256_loadu_ps(b.as_ptr().add(i + 8)) };
+        acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+        i += 16;
+    }
+    while i + 8 <= len {
+        // SAFETY: i + 8 <= len guarantees 8 readable f32 elements.
+        let va = unsafe { _mm256_loadu_ps(a.as_ptr().add(i)) };
+        let vb = unsafe { _mm256_loadu_ps(b.as_ptr().add(i)) };
+        acc0 = _mm256_fmadd_ps(va, vb, acc0);
+        i += 8;
+    }
+    let sum8 = _mm256_add_ps(acc0, acc1);
+    let mut tmp = [0.0_f32; 8];
+    // SAFETY: tmp has exactly 8 f32 elements (256 bits).
+    unsafe { _mm256_storeu_ps(tmp.as_mut_ptr(), sum8) };
+    let mut total: f64 = tmp.iter().map(|&v| v as f64).sum();
+    for idx in i..len {
+        total += (a[idx] as f64) * (b[idx] as f64);
+    }
+    total
+}
+
+#[inline]
+fn dot_f32_as_f64(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: CPU runtime check verified AVX2 + FMA support.
+            return unsafe { dot_f32_avx2_fma(a, b) };
+        }
+    }
+    dot_f32_scalar(a, b)
 }
 
 #[inline]
@@ -341,7 +405,7 @@ impl RustVectorGallery {
             .map(|xs| xs.iter().map(|s| s.as_str()).collect())
             .unwrap_or_default();
 
-        let mut hits = Vec::new();
+        let mut candidates: Vec<(f64, &GalleryEntry)> = Vec::new();
         for entry in self.entries.values() {
             if excluded_uid_set.contains(entry.uid.as_str()) {
                 continue;
@@ -401,7 +465,22 @@ impl RustVectorGallery {
             if sim < min_sim {
                 continue;
             }
-            hits.push(GalleryHitRecord {
+            candidates.push((sim, entry));
+        }
+
+        let cmp = |a: &(f64, &GalleryEntry), b: &(f64, &GalleryEntry)| match b.0.total_cmp(&a.0) {
+            Ordering::Equal => a.1.uid.cmp(&b.1.uid),
+            ord => ord,
+        };
+        if candidates.len() > top_k {
+            candidates.select_nth_unstable_by(top_k - 1, cmp);
+            candidates.truncate(top_k);
+        }
+        candidates.sort_by(cmp);
+
+        let hits = candidates
+            .into_iter()
+            .map(|(sim, entry)| GalleryHitRecord {
                 uid: entry.uid.clone(),
                 global_id: entry.global_id.clone(),
                 camera_id: entry.camera_id.clone(),
@@ -413,14 +492,8 @@ impl RustVectorGallery {
                 part_vis: entry.part_vis,
                 emb: None,
                 alt_emb: None,
-            });
-        }
-
-        hits.sort_by(|a, b| match b.sim.total_cmp(&a.sim) {
-            Ordering::Equal => a.uid.cmp(&b.uid),
-            ord => ord,
-        });
-        hits.truncate(top_k);
+            })
+            .collect();
         Ok(hits)
     }
 
