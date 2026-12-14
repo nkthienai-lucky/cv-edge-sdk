@@ -9,8 +9,8 @@ from typing import Literal
 
 PromMetricType = Literal["gauge", "counter"]
 
-_METRIC_NAME_RE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
-_LABEL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_METRIC_NAME_RE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*\Z")
+_LABEL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*\Z")
 
 
 def escape_prom_label(value: str) -> str:
@@ -83,16 +83,15 @@ class PrometheusMetricsBuilder:
                 f"Metric '{name}' already registered as '{prev}', cannot re-add as '{metric_type}'"
             )
         include_header = prev is None
-        self._seen_types[name] = metric_type
-        self._lines.extend(
-            format_prom_metric(
-                name,
-                metric_type,
-                value,
-                labels=labels,
-                include_type_header=include_header,
-            )
+        formatted = format_prom_metric(
+            name,
+            metric_type,
+            value,
+            labels=labels,
+            include_type_header=include_header,
         )
+        self._seen_types[name] = metric_type
+        self._lines.extend(formatted)
 
     def add_gauge(
         self,

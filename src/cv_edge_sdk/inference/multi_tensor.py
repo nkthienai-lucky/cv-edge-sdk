@@ -48,7 +48,11 @@ class MultiTensorRunner(Protocol):
     def close(self) -> None: ...
 
 
-def _is_cuda_oom(exc: BaseException) -> bool:
+def _is_cuda_oom(exc: BaseException, torch_mod: Any | None = None) -> bool:
+    if torch_mod is not None:
+        oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
     msg = str(exc).lower()
     return "out of memory" in msg or "cudaerrormemoryallocation" in msg
 
@@ -261,6 +265,12 @@ class OnnxMultiTensorRunner:
                 }
                 raw_outputs = self._session.run(list(self._output_names), feed)
             except Exception as exc:
+                if _is_cuda_oom(exc):
+                    raise AppError(
+                        "CV_MODEL_003",
+                        f"CUDA OOM during ONNXRuntime infer: {exc}",
+                        registry=self._registry,
+                    ) from exc
                 raise AppError(
                     "CV_MODEL_002",
                     f"ONNXRuntime infer failed: {exc}",
@@ -359,6 +369,13 @@ class TrtMultiTensorRunner:
             self._trt = trt
             self._torch = torch
 
+            if not hasattr(torch, "cuda") or not torch.cuda.is_available():
+                raise AppError(
+                    "CV_MODEL_002",
+                    f"CUDA is required for TrtMultiTensorRunner ({self._engine_path.name})",
+                    registry=self._registry,
+                )
+
             if trt_logger is not None:
                 logger_obj = trt_logger
             elif trt_mod is not None and hasattr(trt_mod, "Logger"):
@@ -383,7 +400,7 @@ class TrtMultiTensorRunner:
                 if meta_sm and torch.cuda.is_available():
                     major, minor = torch.cuda.get_device_capability(self._device)
                     actual_sm = f"sm_{major}{minor}"
-                    if str(meta_sm) != actual_sm:
+                    if str(meta_sm) not in {actual_sm, f"{major}.{minor}"}:
                         raise AppError(
                             "CV_MODEL_001",
                             f"SM capability mismatch: engine={meta_sm}, device={actual_sm}",
@@ -430,7 +447,16 @@ class TrtMultiTensorRunner:
             self.close()
             raise
         except Exception as exc:
+            torch_ref = getattr(self, "_torch", None)
             self.close()
+            if _is_cuda_oom(exc, torch_ref):
+                if torch_ref is not None and hasattr(torch_ref.cuda, "empty_cache"):
+                    torch_ref.cuda.empty_cache()
+                raise AppError(
+                    "CV_MODEL_003",
+                    f"CUDA OOM while loading TRT engine {self._engine_path.name}: {exc}",
+                    registry=self._registry,
+                ) from exc
             raise AppError(
                 "CV_MODEL_001",
                 f"Failed to initialize TrtMultiTensorRunner: {exc}",
@@ -519,7 +545,7 @@ class TrtMultiTensorRunner:
             except AppError:
                 raise
             except Exception as exc:
-                if _is_cuda_oom(exc):
+                if _is_cuda_oom(exc, self._torch):
                     raise AppError(
                         "CV_MODEL_003", f"CUDA OOM in TRT infer: {exc}", registry=self._registry
                     ) from exc
@@ -550,7 +576,7 @@ def create_multi_tensor_runner(
         return OnnxMultiTensorRunner(
             model_path,
             use_cuda=False,
-            require_cuda=False,
+            require_cuda=require_cuda,
             verify_sha256=verify_sha256,
             strict_meta=strict_meta,
             registry=registry,

@@ -121,6 +121,7 @@ class VramBudgetGovernor:
             t: {} for t in _ALL_TIERS
         }
         self._pending_shed: set[TierName] = set()
+        self._shedding_tiers: set[TierName] = set()
         self._shed_until: float = 0.0
         self._in_shed_cooldown: bool = False
 
@@ -137,7 +138,7 @@ class VramBudgetGovernor:
 
     def _compute_active_state_locked(self) -> GovernorState:
         self._refresh_shedding_locked()
-        if self._in_shed_cooldown:
+        if self._in_shed_cooldown or self._shedding_tiers:
             return "SHEDDING"
         if self._active_leases["vlm"] > 0 or self._resident_mb["vlm"] > 0:
             return "VLM_BURST"
@@ -181,13 +182,21 @@ class VramBudgetGovernor:
             return ("vlm",)
         return ("mask",)
 
-    def _can_admit_locked(self, tier: TierName, req_mb: int) -> tuple[bool, int, int, int]:
+    def _can_admit_locked(
+        self,
+        tier: TierName,
+        req_mb: int,
+        *,
+        planned_freed_mb: int = 0,
+    ) -> tuple[bool, int, int, int]:
         current_res = self._resident_mb[tier]
         delta_managed = max(0, req_mb - current_res)
-        projected_managed = sum(self._resident_mb.values()) + delta_managed
+        projected_managed = (
+            max(0, sum(self._resident_mb.values()) - planned_freed_mb) + delta_managed
+        )
         probe_used = max(0, int(self._probe.used_vram_mb()))
         physical_ceiling = self.config.physical_vram_mb - self.config.driver_safety_margin_mb
-        projected_physical = probe_used + delta_managed
+        projected_physical = max(0, probe_used - planned_freed_mb) + delta_managed
         ok = projected_managed <= self.config.hard_ceiling_mb and (
             projected_physical <= physical_ceiling
         )
@@ -196,22 +205,30 @@ class VramBudgetGovernor:
     def _invoke_shed_unlocked(
         self,
         candidates: list[tuple[TierName, int, Callable[[], None]]],
-    ) -> None:
-        shed_done: list[tuple[TierName, int]] = []
+    ) -> BaseException | None:
+        shed_succeeded: list[tuple[TierName, int]] = []
+        first_exc: BaseException | None = None
+        all_targets = [target_tier for target_tier, _, _ in candidates]
         try:
             for target_tier, snap_gen, handler in candidates:
-                handler()
-                shed_done.append((target_tier, snap_gen))
+                try:
+                    handler()
+                    shed_succeeded.append((target_tier, snap_gen))
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
         finally:
-            if shed_done:
-                with self._lock:
-                    for target_tier, snap_gen in shed_done:
-                        if (
-                            self._active_leases[target_tier] == 0
-                            and self._tier_gen[target_tier] == snap_gen
-                        ):
-                            self._resident_mb[target_tier] = 0
-                            self._pending_shed.discard(target_tier)
+            with self._lock:
+                for target_tier, snap_gen in shed_succeeded:
+                    if (
+                        self._active_leases[target_tier] == 0
+                        and self._tier_gen[target_tier] == snap_gen
+                    ):
+                        self._resident_mb[target_tier] = 0
+                        self._pending_shed.discard(target_tier)
+                for target_tier in all_targets:
+                    self._shedding_tiers.discard(target_tier)
+        return first_exc
 
     def _composite_handler_locked(self, tier: TierName) -> Callable[[], None] | None:
         handlers = list(self._shed_handlers[tier].values())
@@ -236,7 +253,7 @@ class VramBudgetGovernor:
         handler: Callable[[], None] | None = None
         snap_gen = 0
         with self._lock:
-            if self._active_leases[tier] > 0:
+            if self._active_leases[tier] > 0 or tier in self._shedding_tiers:
                 return False
             if self._resident_mb[tier] == 0 and not self._shed_handlers[tier]:
                 return True
@@ -245,13 +262,12 @@ class VramBudgetGovernor:
             if handler is None:
                 self._resident_mb[tier] = 0
                 return True
-        handler()
+            self._shedding_tiers.add(tier)
+        exc = self._invoke_shed_unlocked([(tier, snap_gen, handler)])
+        if exc is not None:
+            raise exc
         with self._lock:
-            if self._active_leases[tier] == 0 and self._tier_gen[tier] == snap_gen:
-                self._resident_mb[tier] = 0
-                self._pending_shed.discard(tier)
-                return True
-            return False
+            return self._resident_mb[tier] == 0
 
     @contextmanager
     def acquire_tier(
@@ -279,18 +295,43 @@ class VramBudgetGovernor:
                     details={"tier": tier, "state": "SHEDDING"},
                     registry=self._registry,
                 )
+            if tier in self._shedding_tiers:
+                raise AppError(
+                    "CV_VRAM_001",
+                    f"Tier '{tier}' is currently shedding weights",
+                    details={"tier": tier, "state": "SHEDDING"},
+                    registry=self._registry,
+                )
             ok, proj_m, proj_p, phys_ceil = self._can_admit_locked(tier, req_mb)
             if not ok:
+                planned_freed = 0
                 for other in self._shed_order_for(tier):
-                    if self._active_leases[other] == 0 and self._resident_mb[other] > 0:
+                    if (
+                        self._active_leases[other] == 0
+                        and self._resident_mb[other] > 0
+                        and other not in self._shedding_tiers
+                    ):
+                        freed_mb = self._resident_mb[other]
                         handler = self._composite_handler_locked(other)
                         if handler is not None:
+                            self._shedding_tiers.add(other)
                             candidates.append((other, self._tier_gen[other], handler))
                         else:
                             self._resident_mb[other] = 0
+                        planned_freed += freed_mb
+                        enough, _, _, _ = self._can_admit_locked(
+                            tier, req_mb, planned_freed_mb=planned_freed
+                        )
+                        if enough:
+                            break
 
         if candidates:
-            self._invoke_shed_unlocked(candidates)
+            shed_exc = self._invoke_shed_unlocked(candidates)
+            if shed_exc is not None and self._logger is not None:
+                self._logger.warning(
+                    f"Tier shed handler raised during admission: {scrub_secrets(str(shed_exc))}",
+                    error_code="CV_VRAM_001",
+                )
 
         lease_id = uuid.uuid4().hex[:12]
         with self._lock:
@@ -299,6 +340,13 @@ class VramBudgetGovernor:
                 raise AppError(
                     "CV_VRAM_001",
                     f"Tier '{tier}' rejected during SHEDDING cooldown",
+                    details={"tier": tier, "state": "SHEDDING"},
+                    registry=self._registry,
+                )
+            if tier in self._shedding_tiers:
+                raise AppError(
+                    "CV_VRAM_001",
+                    f"Tier '{tier}' is currently shedding weights",
                     details={"tier": tier, "state": "SHEDDING"},
                     registry=self._registry,
                 )
@@ -351,15 +399,23 @@ class VramBudgetGovernor:
                 if self._active_leases[tier] == 0 and tier in self._pending_shed:
                     deferred_gen = self._tier_gen[tier]
                     deferred_handler = self._composite_handler_locked(tier)
-                    if deferred_handler is None:
-                        self._resident_mb[tier] = 0
+                    if deferred_handler is None or tier in self._shedding_tiers:
+                        if deferred_handler is None:
+                            self._resident_mb[tier] = 0
                         self._pending_shed.discard(tier)
+                        deferred_handler = None
+                    else:
+                        self._shedding_tiers.add(tier)
             if deferred_handler is not None:
-                deferred_handler()
+                deferred_exc = self._invoke_shed_unlocked([(tier, deferred_gen, deferred_handler)])
                 with self._lock:
-                    if self._active_leases[tier] == 0 and self._tier_gen[tier] == deferred_gen:
-                        self._resident_mb[tier] = 0
-                        self._pending_shed.discard(tier)
+                    self._pending_shed.discard(tier)
+                if deferred_exc is not None and self._logger is not None:
+                    self._logger.warning(
+                        f"Deferred shed handler failed for '{tier}': "
+                        f"{scrub_secrets(str(deferred_exc))}",
+                        error_code="CV_VRAM_002",
+                    )
 
     def record_oom_shedding(self, exc: BaseException) -> None:
         """Enter SHEDDING state on CUDA OOM and evict non-hot tiers safely."""
@@ -368,21 +424,26 @@ class VramBudgetGovernor:
             self._in_shed_cooldown = True
             self._shed_until = self._clock() + self.config.shed_cooldown_sec
             for tier in ("vlm", "mask"):
-                if self._active_leases[tier] == 0:
+                if self._active_leases[tier] == 0 and tier not in self._shedding_tiers:
                     handler = self._composite_handler_locked(tier)
                     if handler is not None and self._resident_mb[tier] > 0:
+                        self._shedding_tiers.add(tier)
                         to_shed_now.append((tier, self._tier_gen[tier], handler))
                     else:
                         self._resident_mb[tier] = 0
                 else:
                     self._pending_shed.add(tier)
 
+        shed_exc: BaseException | None = None
         if to_shed_now:
-            self._invoke_shed_unlocked(to_shed_now)
+            shed_exc = self._invoke_shed_unlocked(to_shed_now)
 
         if self._logger is not None:
             self._logger.critical(
                 f"CUDA OOM shedding triggered: {scrub_secrets(str(exc))}",
                 error_code="CV_VRAM_002",
-                context={"shed_cooldown_sec": self.config.shed_cooldown_sec},
+                context={
+                    "shed_cooldown_sec": self.config.shed_cooldown_sec,
+                    "shed_handler_error": scrub_secrets(str(shed_exc)) if shed_exc else None,
+                },
             )
