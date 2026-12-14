@@ -91,6 +91,8 @@ CORE_ERROR_META: dict[str, ErrorMeta] = {
     "CV_MTMC_004": ErrorMeta(severity="P1", retryable=False, http_status=None),
     "CV_REID_001": ErrorMeta(severity="P1", retryable=False, http_status=None),
     "CV_API_001": ErrorMeta(severity="P2", retryable=True, http_status=503),
+    "CV_VRAM_001": ErrorMeta(severity="P1", retryable=True, http_status=503),
+    "CV_VRAM_002": ErrorMeta(severity="P0", retryable=True, http_status=503),
 }
 
 DEFAULT_ERROR_REGISTRY = ErrorRegistry(CORE_ERROR_META)

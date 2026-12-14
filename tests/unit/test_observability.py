@@ -29,7 +29,7 @@ class _DummyP2Code(StrEnum):
     CV_LPR_001 = "CV_LPR_001"
 
 
-def test_core_error_registry_contains_all_15_codes() -> None:
+def test_core_error_registry_contains_all_core_codes() -> None:
     expected = {
         "CV_INGEST_001",
         "CV_INGEST_002",
@@ -46,6 +46,8 @@ def test_core_error_registry_contains_all_15_codes() -> None:
         "CV_MTMC_004",
         "CV_REID_001",
         "CV_API_001",
+        "CV_VRAM_001",
+        "CV_VRAM_002",
     }
     assert DEFAULT_ERROR_REGISTRY.codes() == expected
     assert set(CORE_ERROR_META.keys()) == expected
