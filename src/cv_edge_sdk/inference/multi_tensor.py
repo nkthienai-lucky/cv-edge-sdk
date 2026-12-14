@@ -352,6 +352,8 @@ class TrtMultiTensorRunner:
         self._runtime: Any = None
         self._engine: Any = None
         self._context: Any = None
+        self._stream: Any = None
+        self._output_buffers: dict[tuple[str, tuple[int, ...], Any], Any] = {}
 
         try:
             if trt_mod is not None:
@@ -443,6 +445,8 @@ class TrtMultiTensorRunner:
 
             self._input_names = tuple(in_names)
             self._output_names = tuple(out_names)
+            if hasattr(self._torch.cuda, "Stream"):
+                self._stream = self._torch.cuda.Stream(device=self._device)
         except AppError:
             self.close()
             raise
@@ -475,14 +479,42 @@ class TrtMultiTensorRunner:
     def output_names(self) -> tuple[str, ...]:
         return self._output_names
 
-    def infer(self, inputs: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-        """Run synchronous multi-input TensorRT inference."""
+    def _resolve_exec_stream(self) -> Any:
+        if self._stream is not None:
+            caller_stream = self._torch.cuda.current_stream(self._device)
+            if hasattr(self._stream, "wait_stream") and caller_stream is not self._stream:
+                self._stream.wait_stream(caller_stream)
+            return self._stream
+        return self._torch.cuda.current_stream(self._device)
+
+    def _get_or_alloc_output(self, out_name: str, out_shape: tuple[int, ...], out_pt: Any) -> Any:
+        key = (out_name, out_shape, out_pt)
+        buf = self._output_buffers.get(key)
+        if buf is None:
+            buf = self._torch.empty(out_shape, dtype=out_pt, device=self._device)
+            self._output_buffers[key] = buf
+        return buf
+
+    def infer(
+        self,
+        inputs: Mapping[str, np.ndarray],
+        *,
+        check_finite: bool = True,
+    ) -> dict[str, np.ndarray]:
+        """Run synchronous multi-input TensorRT inference returning NumPy arrays."""
         with self._lock:
             if self._context is None or self._engine is None:
                 raise AppError(
                     "CV_MODEL_002", "TrtMultiTensorRunner is closed", registry=self._registry
                 )
-            _validate_inputs_mapping(inputs, self._input_names, registry=self._registry)
+            if check_finite:
+                _validate_inputs_mapping(inputs, self._input_names, registry=self._registry)
+            elif set(inputs.keys()) != set(self._input_names):
+                raise AppError(
+                    "CV_MODEL_002",
+                    f"Input keys {sorted(inputs)} != expected {list(self._input_names)}",
+                    registry=self._registry,
+                )
 
             try:
                 device_tensors: dict[str, Any] = {}
@@ -520,11 +552,11 @@ class TrtMultiTensorRunner:
                         self._engine.get_tensor_dtype(out_name),
                         registry=self._registry,
                     )
-                    out_dev = self._torch.empty(out_shape, dtype=out_pt, device=self._device)
+                    out_dev = self._get_or_alloc_output(out_name, out_shape, out_pt)
                     out_tensors[out_name] = out_dev
                     self._context.set_tensor_address(out_name, int(out_dev.data_ptr()))
 
-                stream = self._torch.cuda.current_stream(self._device)
+                stream = self._resolve_exec_stream()
                 ok_exec = self._context.execute_async_v3(int(stream.cuda_stream))
                 if ok_exec is False:
                     raise AppError(
@@ -553,8 +585,89 @@ class TrtMultiTensorRunner:
                     "CV_MODEL_002", f"TRT infer failed: {exc}", registry=self._registry
                 ) from exc
 
+    def infer_gpu_tensors(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """Run multi-input TRT inference directly over already-resident GPU tensors."""
+        with self._lock:
+            if self._context is None or self._engine is None:
+                raise AppError(
+                    "CV_MODEL_002", "TrtMultiTensorRunner is closed", registry=self._registry
+                )
+            if set(inputs.keys()) != set(self._input_names):
+                raise AppError(
+                    "CV_MODEL_002",
+                    f"Input keys {sorted(inputs)} != expected {list(self._input_names)}",
+                    registry=self._registry,
+                )
+
+            try:
+                prepared: dict[str, Any] = {}
+                for name in self._input_names:
+                    t_in = inputs[name]
+                    target_pt = _trt_dtype_to_torch(
+                        self._trt,
+                        self._torch,
+                        self._engine.get_tensor_dtype(name),
+                        registry=self._registry,
+                    )
+                    if getattr(t_in, "dtype", None) != target_pt and hasattr(t_in, "to"):
+                        t_in = t_in.to(dtype=target_pt)
+                    if hasattr(t_in, "is_contiguous") and not t_in.is_contiguous():
+                        t_in = t_in.contiguous()
+                    shape = tuple(int(d) for d in t_in.shape)
+                    ok_shape = self._context.set_input_shape(name, shape)
+                    if ok_shape is False:
+                        raise AppError(
+                            "CV_MODEL_002",
+                            f"Failed to set TRT input shape {shape} for '{name}'",
+                            registry=self._registry,
+                        )
+                    prepared[name] = t_in
+                    self._context.set_tensor_address(name, int(t_in.data_ptr()))
+
+                out_tensors: dict[str, Any] = {}
+                for out_name in self._output_names:
+                    out_shape = tuple(int(d) for d in self._context.get_tensor_shape(out_name))
+                    if not out_shape or any(dim < 0 for dim in out_shape):
+                        raise AppError(
+                            "CV_MODEL_002",
+                            f"Unresolved TRT output shape {out_shape} for '{out_name}'",
+                            registry=self._registry,
+                        )
+                    out_pt = _trt_dtype_to_torch(
+                        self._trt,
+                        self._torch,
+                        self._engine.get_tensor_dtype(out_name),
+                        registry=self._registry,
+                    )
+                    out_dev = self._torch.empty(out_shape, dtype=out_pt, device=self._device)
+                    out_tensors[out_name] = out_dev
+                    self._context.set_tensor_address(out_name, int(out_dev.data_ptr()))
+
+                stream = self._resolve_exec_stream()
+                ok_exec = self._context.execute_async_v3(int(stream.cuda_stream))
+                if ok_exec is False:
+                    raise AppError(
+                        "CV_MODEL_002",
+                        "TensorRT execute_async_v3 returned False",
+                        registry=self._registry,
+                    )
+                stream.synchronize()
+                return out_tensors
+            except AppError:
+                raise
+            except Exception as exc:
+                if _is_cuda_oom(exc, self._torch):
+                    raise AppError(
+                        "CV_MODEL_003", f"CUDA OOM in TRT infer: {exc}", registry=self._registry
+                    ) from exc
+                raise AppError(
+                    "CV_MODEL_002", f"TRT infer_gpu_tensors failed: {exc}", registry=self._registry
+                ) from exc
+
     def close(self) -> None:
         with self._lock:
+            self._output_buffers.clear()
+            self._stream = None
             self._context = None
             self._engine = None
             self._runtime = None

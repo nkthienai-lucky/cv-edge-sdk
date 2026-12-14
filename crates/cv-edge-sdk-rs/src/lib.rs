@@ -385,6 +385,32 @@ fn parse_warp(affine_warp: Option<&Bound<'_, PyAny>>) -> PyResult<Option<[[f64; 
 }
 
 fn parse_float_vec(seq_obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<Vec<f64>> {
+    use pyo3::buffer::PyBuffer;
+
+    if let Ok(buf) = PyBuffer::<f32>::get(seq_obj) {
+        if buf.dimensions() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "{ctx}: expected 1-D vector, got {}D",
+                buf.dimensions()
+            )));
+        }
+        let slice = buf.as_slice(seq_obj.py()).ok_or_else(|| {
+            PyValueError::new_err(format!("{ctx}: float32 buffer must be C-contiguous"))
+        })?;
+        return Ok(slice.iter().map(|ro| ro.get() as f64).collect());
+    }
+    if let Ok(buf) = PyBuffer::<f64>::get(seq_obj) {
+        if buf.dimensions() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "{ctx}: expected 1-D vector, got {}D",
+                buf.dimensions()
+            )));
+        }
+        let slice = buf.as_slice(seq_obj.py()).ok_or_else(|| {
+            PyValueError::new_err(format!("{ctx}: float64 buffer must be C-contiguous"))
+        })?;
+        return Ok(slice.iter().map(|ro| ro.get()).collect());
+    }
     let seq = seq_obj.cast::<PySequence>()?;
     let n = seq.len()?;
     let mut out = Vec::with_capacity(n);
@@ -431,6 +457,7 @@ impl PyRustUnifiedTracker {
     #[pyo3(signature = (detections, frame_idx, ts_ms, frame_wh=None, affine_warp=None))]
     fn update(
         &mut self,
+        py: Python<'_>,
         detections: &Bound<'_, PyList>,
         frame_idx: i64,
         ts_ms: i64,
@@ -467,9 +494,9 @@ impl PyRustUnifiedTracker {
             });
         }
         let warp = parse_warp(affine_warp)?;
-        let out = self
-            .inner
-            .update(parsed, frame_idx, ts_ms, frame_wh, warp)
+        let tracker = &mut self.inner;
+        let out = py
+            .detach(|| tracker.update(parsed, frame_idx, ts_ms, frame_wh, warp))
             .map_err(PyValueError::new_err)?;
         Ok(out
             .into_iter()
@@ -492,6 +519,7 @@ impl PyRustUnifiedTracker {
     #[pyo3(signature = (frame_idx, ts_ms, frame_wh=None, is_stride_skip=false, affine_warp=None))]
     fn predict_only(
         &mut self,
+        py: Python<'_>,
         frame_idx: i64,
         ts_ms: i64,
         frame_wh: Option<(i64, i64)>,
@@ -499,9 +527,8 @@ impl PyRustUnifiedTracker {
         affine_warp: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<TrackOutputTuple>> {
         let warp = parse_warp(affine_warp)?;
-        let out = self
-            .inner
-            .predict_only(frame_idx, ts_ms, frame_wh, is_stride_skip, warp);
+        let tracker = &mut self.inner;
+        let out = py.detach(|| tracker.predict_only(frame_idx, ts_ms, frame_wh, is_stride_skip, warp));
         Ok(out
             .into_iter()
             .map(|r| {
@@ -640,6 +667,7 @@ impl PyRustVectorGallery {
     #[pyo3(signature = (query_emb, top_k=10, class_label=None, allowed_classes=None, exclude_camera_id=None, exclude_uids=None, min_t_ms=None, max_t_ms=None, min_sim=0.0, part_vis_q=(1.0, 1.0), allowed_camera_ids=None))]
     fn search(
         &self,
+        py: Python<'_>,
         query_emb: &Bound<'_, PyAny>,
         top_k: usize,
         class_label: Option<&str>,
@@ -653,21 +681,23 @@ impl PyRustVectorGallery {
         allowed_camera_ids: Option<Vec<String>>,
     ) -> PyResult<Vec<SearchHitTuple>> {
         let q_vec = parse_float_vec(query_emb, "CV_MTMC_001: query_emb")?;
-        let hits = self
-            .inner
-            .search(
-                q_vec,
-                top_k,
-                class_label,
-                allowed_classes.as_deref(),
-                exclude_camera_id,
-                exclude_uids.as_deref(),
-                min_t_ms,
-                max_t_ms,
-                min_sim,
-                part_vis_q,
-                allowed_camera_ids.as_deref(),
-            )
+        let gallery = &self.inner;
+        let hits = py
+            .detach(|| {
+                gallery.search(
+                    q_vec,
+                    top_k,
+                    class_label,
+                    allowed_classes.as_deref(),
+                    exclude_camera_id,
+                    exclude_uids.as_deref(),
+                    min_t_ms,
+                    max_t_ms,
+                    min_sim,
+                    part_vis_q,
+                    allowed_camera_ids.as_deref(),
+                )
+            })
             .map_err(PyValueError::new_err)?;
         Ok(hits
             .into_iter()

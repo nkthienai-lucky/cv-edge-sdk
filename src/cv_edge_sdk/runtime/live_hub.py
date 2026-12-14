@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import base64
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 
@@ -14,9 +15,31 @@ class LiveFrameHub:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._seq = 0
+        self._subscribers = 0
         self._payload: dict[str, Any] | None = None
         self._jpeg_bytes: bytes | None = None
         self._jpeg_b64: str | None = None
+
+    @property
+    def subscriber_count(self) -> int:
+        with self._cond:
+            return self._subscribers
+
+    @property
+    def has_subscribers(self) -> bool:
+        with self._cond:
+            return self._subscribers > 0
+
+    @contextmanager
+    def subscribe(self) -> Iterator[None]:
+        """Track an active MJPEG/live stream consumer while inside the context."""
+        with self._cond:
+            self._subscribers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._subscribers = max(0, self._subscribers - 1)
 
     def publish(
         self,
@@ -25,13 +48,11 @@ class LiveFrameHub:
         jpeg_bytes: bytes | None = None,
         jpeg_b64: str | None = None,
     ) -> int:
-        """Publish a new frame snapshot and wake waiting MJPEG/WebSocket consumers."""
+        """Publish a new frame snapshot without eager Base64 encoding."""
         raw_bytes: bytes | None = jpeg_bytes
         raw_b64: str | None = jpeg_b64
         if raw_bytes is None and raw_b64 is not None:
             raw_bytes = base64.b64decode(raw_b64)
-        elif raw_b64 is None and raw_bytes is not None:
-            raw_b64 = base64.b64encode(raw_bytes).decode("ascii")
 
         with self._cond:
             self._seq += 1
@@ -42,14 +63,17 @@ class LiveFrameHub:
             return self._seq
 
     def snapshot(self, *, include_frame: bool = True) -> tuple[int, dict[str, Any] | None]:
-        """Return (seq, payload_copy) optionally embedding `jpeg_b64`."""
+        """Return (seq, payload_copy), lazily encoding `jpeg_b64` only when requested."""
         with self._cond:
             if self._payload is None:
                 return self._seq, None
             out = dict(self._payload)
-            if include_frame and self._jpeg_b64 is not None:
-                out["jpeg_b64"] = self._jpeg_b64
-            elif not include_frame:
+            if include_frame:
+                if self._jpeg_b64 is None and self._jpeg_bytes is not None:
+                    self._jpeg_b64 = base64.b64encode(self._jpeg_bytes).decode("ascii")
+                if self._jpeg_b64 is not None:
+                    out["jpeg_b64"] = self._jpeg_b64
+            else:
                 out.pop("jpeg_b64", None)
             return self._seq, out
 
