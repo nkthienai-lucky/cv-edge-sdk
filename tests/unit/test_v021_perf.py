@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -11,17 +12,28 @@ import numpy as np
 import pytest
 
 from cv_edge_sdk.inference import TrtMultiTensorRunner, sha256_file, write_sidecar_meta
+from cv_edge_sdk.observability import AppError
 from cv_edge_sdk.reid import VectorGallery
 from cv_edge_sdk.runtime import LiveFrameHub
 
 
 class _FakeTensor:
-    def __init__(self, arr: np.ndarray, *, dtype: Any) -> None:
+    def __init__(self, arr: np.ndarray, *, dtype: Any, device: str = "cuda:0") -> None:
         self.arr = np.asarray(arr)
         self.dtype = dtype
+        self.device = device
 
-    def to(self, *, dtype: Any) -> _FakeTensor:
-        return _FakeTensor(self.arr, dtype=dtype)
+    def to(self, *, dtype: Any | None = None, device: str | None = None) -> _FakeTensor:
+        next_arr = self.arr
+        if dtype == "f32":
+            next_arr = next_arr.astype(np.float32)
+        elif dtype == "f16":
+            next_arr = next_arr.astype(np.float16)
+        return _FakeTensor(
+            next_arr,
+            dtype=dtype if dtype is not None else self.dtype,
+            device=device if device is not None else self.device,
+        )
 
     def is_contiguous(self) -> bool:
         return bool(self.arr.flags["C_CONTIGUOUS"])
@@ -218,6 +230,12 @@ def test_live_frame_hub_lazy_b64_and_subscriber_tracking(monkeypatch: pytest.Mon
     assert not hub.has_subscribers
     assert hub.subscriber_count == 0
 
+    with pytest.raises(RuntimeError, match="boom"), hub.subscribe():
+        assert hub.subscriber_count == 1
+        raise RuntimeError("boom")
+    assert hub.subscriber_count == 0
+    assert not hub.has_subscribers
+
 
 def test_trt_multi_tensor_runner_dedicated_stream_pooled_bufs_and_gpu_tensors(
     tmp_path: Path,
@@ -248,13 +266,24 @@ def test_trt_multi_tensor_runner_dedicated_stream_pooled_bufs_and_gpu_tensors(
 
     gpu_out = runner.infer_gpu_tensors(
         {
-            "a": _FakeTensor(a, dtype="f32"),
-            "b": _FakeTensor(b, dtype="f32"),
+            "a": _FakeTensor(a, dtype="f32", device="cpu"),
+            "b": _FakeTensor(b.T.copy().T, dtype="f32", device="cuda:0"),
         }
     )
     assert set(gpu_out.keys()) == {"sum", "diff"}
     assert np.allclose(gpu_out["sum"].arr, a + b)
     assert np.allclose(gpu_out["diff"].arr, a - b)
+
+    bad_a = a.copy()
+    bad_a[0, 0] = np.nan
+    with pytest.raises(AppError) as nan_exc:
+        runner.infer({"a": bad_a, "b": b}, check_finite=True)
+    assert nan_exc.value.code == "CV_MODEL_002"
+    # check_finite=False skips finite scan while preserving non-empty ndarray guard
+    _ = runner.infer({"a": bad_a, "b": b}, check_finite=False)
+    with pytest.raises(AppError) as empty_exc:
+        runner.infer({"a": np.zeros((0, 3), dtype=np.float32), "b": b}, check_finite=False)
+    assert empty_exc.value.code == "CV_MODEL_002"
 
     runner.close()
     assert runner._stream is None
@@ -274,7 +303,7 @@ def test_rust_gallery_zero_copy_avx2_and_topk_parity() -> None:
         py_gal.upsert(f"u{i}", f"g{i}", "cam0", cls_lbl, i * 40, i * 40 + 40, vec)
         rs_gal.upsert(f"u{i}", f"g{i}", "cam0", cls_lbl, i * 40, i * 40 + 40, vec)
 
-    q = rng.standard_normal(768).astype(np.float32)
+    q = rng.standard_normal(768).astype(np.float64)
     py_hits = py_gal.search(q, top_k=10, min_sim=-1.0)
     rs_hits = rs_gal.search(q, top_k=10, min_sim=-1.0)
 
@@ -282,3 +311,30 @@ def test_rust_gallery_zero_copy_avx2_and_topk_parity() -> None:
     assert [h.uid for h in rs_hits] == [h.uid for h in py_hits]
     max_diff = max(abs(r.sim - p.sim) for r, p in zip(rs_hits, py_hits, strict=True))
     assert max_diff < 1e-5
+
+    assert rs_gal.search(q, top_k=0, min_sim=-1.0) == []
+    assert len(rs_gal.search(q, top_k=500, min_sim=-1.0)) == len(rs_gal)
+
+    # Strided 1-D numpy slice fallback + raw Rust concurrency (RwLock under py.detach)
+    raw_rs = rs_gal._impl
+    strided_base = rng.standard_normal(1536).astype(np.float32)
+    strided_vec = strided_base[::2]
+    assert not strided_vec.flags["C_CONTIGUOUS"]
+    assert len(raw_rs.search(strided_vec, top_k=5, min_sim=-1.0)) == 5
+
+    def _worker_search(idx: int) -> int:
+        vec = rng.standard_normal(768).astype(np.float32)
+        return len(raw_rs.search(vec, top_k=5, min_sim=-1.0)) + idx * 0
+
+    def _worker_upsert(idx: int) -> None:
+        vec = rng.standard_normal(768).astype(np.float32)
+        raw_rs.upsert(f"conc_{idx}", f"g_conc_{idx}", "cam1", "person", 1000, 1040, vec)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = []
+        for idx in range(60):
+            futs.append(pool.submit(_worker_search, idx))
+            futs.append(pool.submit(_worker_upsert, idx))
+        for fut in futs:
+            fut.result()
+    assert len(rs_gal) == 310

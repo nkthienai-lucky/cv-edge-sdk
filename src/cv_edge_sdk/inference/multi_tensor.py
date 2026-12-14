@@ -43,7 +43,9 @@ class MultiTensorRunner(Protocol):
     @property
     def output_names(self) -> tuple[str, ...]: ...
 
-    def infer(self, inputs: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]: ...
+    def infer(
+        self, inputs: Mapping[str, np.ndarray], *, check_finite: bool = True
+    ) -> dict[str, np.ndarray]: ...
 
     def close(self) -> None: ...
 
@@ -62,6 +64,7 @@ def _validate_inputs_mapping(
     expected_names: tuple[str, ...],
     *,
     registry: ErrorRegistry = DEFAULT_ERROR_REGISTRY,
+    check_finite: bool = True,
 ) -> None:
     actual_keys = set(inputs.keys())
     expected_set = set(expected_names)
@@ -81,7 +84,7 @@ def _validate_inputs_mapping(
                 f"Input '{name}' must be a non-empty numpy.ndarray",
                 registry=registry,
             )
-        if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+        if check_finite and np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
             raise AppError(
                 "CV_MODEL_002",
                 f"Input '{name}' contains NaN or Inf values",
@@ -250,14 +253,21 @@ class OnnxMultiTensorRunner:
     def output_names(self) -> tuple[str, ...]:
         return self._output_names
 
-    def infer(self, inputs: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    def infer(
+        self, inputs: Mapping[str, np.ndarray], *, check_finite: bool = True
+    ) -> dict[str, np.ndarray]:
         """Run synchronous multi-input inference over ONNX Runtime."""
         with self._lock:
             if self._session is None:
                 raise AppError(
                     "CV_MODEL_002", "OnnxMultiTensorRunner is closed", registry=self._registry
                 )
-            _validate_inputs_mapping(inputs, self._input_names, registry=self._registry)
+            _validate_inputs_mapping(
+                inputs,
+                self._input_names,
+                registry=self._registry,
+                check_finite=check_finite,
+            )
             try:
                 feed: dict[str, np.ndarray] = {
                     name: np.ascontiguousarray(inputs[name], dtype=self._input_dtypes[name])
@@ -482,7 +492,7 @@ class TrtMultiTensorRunner:
     def _resolve_exec_stream(self) -> Any:
         if self._stream is not None:
             caller_stream = self._torch.cuda.current_stream(self._device)
-            if hasattr(self._stream, "wait_stream") and caller_stream is not self._stream:
+            if hasattr(self._stream, "wait_stream") and caller_stream != self._stream:
                 self._stream.wait_stream(caller_stream)
             return self._stream
         return self._torch.cuda.current_stream(self._device)
@@ -491,6 +501,8 @@ class TrtMultiTensorRunner:
         key = (out_name, out_shape, out_pt)
         buf = self._output_buffers.get(key)
         if buf is None:
+            if len(self._output_buffers) >= 64:
+                self._output_buffers.clear()
             buf = self._torch.empty(out_shape, dtype=out_pt, device=self._device)
             self._output_buffers[key] = buf
         return buf
@@ -507,14 +519,12 @@ class TrtMultiTensorRunner:
                 raise AppError(
                     "CV_MODEL_002", "TrtMultiTensorRunner is closed", registry=self._registry
                 )
-            if check_finite:
-                _validate_inputs_mapping(inputs, self._input_names, registry=self._registry)
-            elif set(inputs.keys()) != set(self._input_names):
-                raise AppError(
-                    "CV_MODEL_002",
-                    f"Input keys {sorted(inputs)} != expected {list(self._input_names)}",
-                    registry=self._registry,
-                )
+            _validate_inputs_mapping(
+                inputs,
+                self._input_names,
+                registry=self._registry,
+                check_finite=check_finite,
+            )
 
             try:
                 device_tensors: dict[str, Any] = {}
@@ -600,6 +610,11 @@ class TrtMultiTensorRunner:
                 )
 
             try:
+                target_device = (
+                    self._torch.device(self._device)
+                    if hasattr(self._torch, "device")
+                    else self._device
+                )
                 prepared: dict[str, Any] = {}
                 for name in self._input_names:
                     t_in = inputs[name]
@@ -609,6 +624,12 @@ class TrtMultiTensorRunner:
                         self._engine.get_tensor_dtype(name),
                         registry=self._registry,
                     )
+                    t_device = getattr(t_in, "device", None)
+                    need_device_move = t_device is None or (
+                        t_device != target_device and str(t_device) != str(self._device)
+                    )
+                    if need_device_move and hasattr(t_in, "to"):
+                        t_in = t_in.to(device=self._device)
                     if getattr(t_in, "dtype", None) != target_pt and hasattr(t_in, "to"):
                         t_in = t_in.to(dtype=target_pt)
                     if hasattr(t_in, "is_contiguous") and not t_in.is_contiguous():

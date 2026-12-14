@@ -63,19 +63,26 @@ class LiveFrameHub:
             return self._seq
 
     def snapshot(self, *, include_frame: bool = True) -> tuple[int, dict[str, Any] | None]:
-        """Return (seq, payload_copy), lazily encoding `jpeg_b64` only when requested."""
+        """Return (seq, payload_copy), lazily encoding `jpeg_b64` outside the lock."""
         with self._cond:
             if self._payload is None:
                 return self._seq, None
+            seq = self._seq
             out = dict(self._payload)
-            if include_frame:
-                if self._jpeg_b64 is None and self._jpeg_bytes is not None:
-                    self._jpeg_b64 = base64.b64encode(self._jpeg_bytes).decode("ascii")
-                if self._jpeg_b64 is not None:
-                    out["jpeg_b64"] = self._jpeg_b64
-            else:
+            if not include_frame:
                 out.pop("jpeg_b64", None)
-            return self._seq, out
+                return seq, out
+            cached_b64 = self._jpeg_b64
+            raw_bytes = self._jpeg_bytes
+
+        if cached_b64 is None and raw_bytes is not None:
+            cached_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            with self._cond:
+                if self._seq == seq and self._jpeg_b64 is None:
+                    self._jpeg_b64 = cached_b64
+        if cached_b64 is not None:
+            out["jpeg_b64"] = cached_b64
+        return seq, out
 
     def wait_for_jpeg(self, last_seq: int, timeout_sec: float = 1.0) -> tuple[int, bytes | None]:
         """Block until a newer sequence arrives or timeout elapses, returning (seq, jpeg_bytes)."""

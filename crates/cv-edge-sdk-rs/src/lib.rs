@@ -7,6 +7,7 @@ pub mod lsap;
 pub mod tracker;
 
 use std::collections::HashMap;
+use std::sync::{Mutex, RwLock};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -394,10 +395,14 @@ fn parse_float_vec(seq_obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<Vec<f64>> 
                 buf.dimensions()
             )));
         }
-        let slice = buf.as_slice(seq_obj.py()).ok_or_else(|| {
-            PyValueError::new_err(format!("{ctx}: float32 buffer must be C-contiguous"))
-        })?;
-        return Ok(slice.iter().map(|ro| ro.get() as f64).collect());
+        if let Some(slice) = buf.as_slice(seq_obj.py()) {
+            return Ok(slice.iter().map(|ro| ro.get() as f64).collect());
+        }
+        return Ok(buf
+            .to_vec(seq_obj.py())?
+            .into_iter()
+            .map(|v| v as f64)
+            .collect());
     }
     if let Ok(buf) = PyBuffer::<f64>::get(seq_obj) {
         if buf.dimensions() != 1 {
@@ -406,10 +411,10 @@ fn parse_float_vec(seq_obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<Vec<f64>> 
                 buf.dimensions()
             )));
         }
-        let slice = buf.as_slice(seq_obj.py()).ok_or_else(|| {
-            PyValueError::new_err(format!("{ctx}: float64 buffer must be C-contiguous"))
-        })?;
-        return Ok(slice.iter().map(|ro| ro.get()).collect());
+        if let Some(slice) = buf.as_slice(seq_obj.py()) {
+            return Ok(slice.iter().map(|ro| ro.get()).collect());
+        }
+        return buf.to_vec(seq_obj.py());
     }
     let seq = seq_obj.cast::<PySequence>()?;
     let n = seq.len()?;
@@ -423,7 +428,7 @@ fn parse_float_vec(seq_obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<Vec<f64>> 
 
 #[pyclass]
 pub struct PyRustUnifiedTracker {
-    inner: RustUnifiedTracker,
+    inner: Mutex<RustUnifiedTracker>,
 }
 
 #[pymethods]
@@ -436,27 +441,33 @@ impl PyRustUnifiedTracker {
             None => TrackerConfig::default(),
         };
         Ok(Self {
-            inner: RustUnifiedTracker::new(cfg),
+            inner: Mutex::new(RustUnifiedTracker::new(cfg)),
         })
     }
 
-    fn reset(&mut self) {
-        self.inner.reset();
+    fn reset(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).reset();
     }
 
     #[getter]
     fn alive_track_count(&self) -> usize {
-        self.inner.alive_track_count()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alive_track_count()
     }
 
     #[getter]
     fn pending_track_count(&self) -> usize {
-        self.inner.pending_track_count()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_track_count()
     }
 
     #[pyo3(signature = (detections, frame_idx, ts_ms, frame_wh=None, affine_warp=None))]
     fn update(
-        &mut self,
+        &self,
         py: Python<'_>,
         detections: &Bound<'_, PyList>,
         frame_idx: i64,
@@ -494,9 +505,11 @@ impl PyRustUnifiedTracker {
             });
         }
         let warp = parse_warp(affine_warp)?;
-        let tracker = &mut self.inner;
         let out = py
-            .detach(|| tracker.update(parsed, frame_idx, ts_ms, frame_wh, warp))
+            .detach(|| {
+                let mut tracker = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.update(parsed, frame_idx, ts_ms, frame_wh, warp)
+            })
             .map_err(PyValueError::new_err)?;
         Ok(out
             .into_iter()
@@ -518,7 +531,7 @@ impl PyRustUnifiedTracker {
 
     #[pyo3(signature = (frame_idx, ts_ms, frame_wh=None, is_stride_skip=false, affine_warp=None))]
     fn predict_only(
-        &mut self,
+        &self,
         py: Python<'_>,
         frame_idx: i64,
         ts_ms: i64,
@@ -527,8 +540,10 @@ impl PyRustUnifiedTracker {
         affine_warp: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<TrackOutputTuple>> {
         let warp = parse_warp(affine_warp)?;
-        let tracker = &mut self.inner;
-        let out = py.detach(|| tracker.predict_only(frame_idx, ts_ms, frame_wh, is_stride_skip, warp));
+        let out = py.detach(|| {
+            let mut tracker = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.predict_only(frame_idx, ts_ms, frame_wh, is_stride_skip, warp)
+        });
         Ok(out
             .into_iter()
             .map(|r| {
@@ -547,8 +562,10 @@ impl PyRustUnifiedTracker {
             .collect())
     }
 
-    fn pop_closed_tracks(&mut self) -> Vec<ClosedTrackTuple> {
+    fn pop_closed_tracks(&self) -> Vec<ClosedTrackTuple> {
         self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .pop_closed_tracks()
             .into_iter()
             .map(|c| {
@@ -563,8 +580,10 @@ impl PyRustUnifiedTracker {
             .collect()
     }
 
-    fn flush_closed(&mut self) -> Vec<ClosedTrackTuple> {
+    fn flush_closed(&self) -> Vec<ClosedTrackTuple> {
         self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .flush_closed()
             .into_iter()
             .map(|c| {
@@ -582,7 +601,7 @@ impl PyRustUnifiedTracker {
 
 #[pyclass]
 pub struct PyRustVectorGallery {
-    inner: RustVectorGallery,
+    inner: RwLock<RustVectorGallery>,
 }
 
 #[pymethods]
@@ -592,17 +611,20 @@ impl PyRustVectorGallery {
     fn new(dim: usize, max_entries: Option<usize>, part_layout: &str) -> PyResult<Self> {
         let inner = RustVectorGallery::new(dim, max_entries, part_layout)
             .map_err(PyValueError::new_err)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: RwLock::new(inner),
+        })
     }
 
     fn __len__(&self) -> usize {
-        self.inner.len()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (uid, global_id, camera_id, class_label, t_start_ms, t_end_ms, emb, alt_emb=None, part_vis=(1.0, 1.0), exact_key=None))]
     fn upsert(
-        &mut self,
+        &self,
+        py: Python<'_>,
         uid: String,
         global_id: String,
         camera_id: String,
@@ -619,8 +641,9 @@ impl PyRustVectorGallery {
             Some(a) if !a.is_none() => Some(parse_float_vec(a, "CV_MTMC_001: alt_emb")?),
             _ => None,
         };
-        self.inner
-            .upsert(
+        py.detach(|| {
+            let mut gallery = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            gallery.upsert(
                 uid,
                 global_id,
                 camera_id,
@@ -632,35 +655,39 @@ impl PyRustVectorGallery {
                 part_vis,
                 exact_key,
             )
-            .map_err(PyValueError::new_err)
+        })
+        .map_err(PyValueError::new_err)
     }
 
     #[pyo3(signature = (exact_key, class_label=None, include_embeddings=false))]
     fn lookup_exact_key(
         &self,
+        py: Python<'_>,
         exact_key: &str,
         class_label: Option<&str>,
         include_embeddings: bool,
     ) -> Vec<GalleryHitTuple> {
-        self.inner
-            .lookup_exact_key(exact_key, class_label, include_embeddings)
-            .into_iter()
-            .map(|h| {
-                (
-                    h.uid,
-                    h.global_id,
-                    h.camera_id,
-                    h.class_label,
-                    h.t_start_ms,
-                    h.t_end_ms,
-                    h.exact_key,
-                    h.sim,
-                    h.part_vis,
-                    h.emb,
-                    h.alt_emb,
-                )
-            })
-            .collect()
+        py.detach(|| {
+            let gallery = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            gallery.lookup_exact_key(exact_key, class_label, include_embeddings)
+        })
+        .into_iter()
+        .map(|h| {
+            (
+                h.uid,
+                h.global_id,
+                h.camera_id,
+                h.class_label,
+                h.t_start_ms,
+                h.t_end_ms,
+                h.exact_key,
+                h.sim,
+                h.part_vis,
+                h.emb,
+                h.alt_emb,
+            )
+        })
+        .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -681,9 +708,9 @@ impl PyRustVectorGallery {
         allowed_camera_ids: Option<Vec<String>>,
     ) -> PyResult<Vec<SearchHitTuple>> {
         let q_vec = parse_float_vec(query_emb, "CV_MTMC_001: query_emb")?;
-        let gallery = &self.inner;
         let hits = py
             .detach(|| {
+                let gallery = self.inner.read().unwrap_or_else(|e| e.into_inner());
                 gallery.search(
                     q_vec,
                     top_k,
@@ -717,20 +744,40 @@ impl PyRustVectorGallery {
             .collect())
     }
 
-    fn rebind_global_id(&mut self, old_global_id: &str, new_global_id: &str) -> usize {
-        self.inner.rebind_global_id(old_global_id, new_global_id)
+    fn rebind_global_id(&self, py: Python<'_>, old_global_id: &str, new_global_id: &str) -> usize {
+        py.detach(|| {
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .rebind_global_id(old_global_id, new_global_id)
+        })
     }
 
-    fn delete_by_uids(&mut self, uids: Vec<String>) -> usize {
-        self.inner.delete_by_uids(&uids)
+    fn delete_by_uids(&self, py: Python<'_>, uids: Vec<String>) -> usize {
+        py.detach(|| {
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .delete_by_uids(&uids)
+        })
     }
 
-    fn evict_older_than(&mut self, cutoff_ms: i64) -> usize {
-        self.inner.evict_older_than(cutoff_ms)
+    fn evict_older_than(&self, py: Python<'_>, cutoff_ms: i64) -> usize {
+        py.detach(|| {
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .evict_older_than(cutoff_ms)
+        })
     }
 
-    fn clear(&mut self) {
-        self.inner.clear();
+    fn clear(&self, py: Python<'_>) {
+        py.detach(|| {
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear()
+        });
     }
 }
 

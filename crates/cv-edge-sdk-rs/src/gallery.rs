@@ -58,11 +58,12 @@ fn validate_and_normalize(vec: &[f64], dim: usize, name: &str) -> Result<Vec<f32
 
 #[inline]
 fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f64 {
+    let len = a.len().min(b.len());
     let mut s0 = 0.0_f64;
     let mut s1 = 0.0_f64;
     let mut s2 = 0.0_f64;
     let mut s3 = 0.0_f64;
-    let chunks = a.len() / 4;
+    let chunks = len / 4;
     for i in 0..chunks {
         let base = i * 4;
         s0 += (a[base] as f64) * (b[base] as f64);
@@ -71,7 +72,7 @@ fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f64 {
         s3 += (a[base + 3] as f64) * (b[base + 3] as f64);
     }
     let mut total = (s0 + s1) + (s2 + s3);
-    for idx in (chunks * 4)..a.len() {
+    for idx in (chunks * 4)..len {
         total += (a[idx] as f64) * (b[idx] as f64);
     }
     total

@@ -437,6 +437,8 @@ class VectorGallery:
                 raise ValueError("CV_MTMC_001: embedding must not be boolean")
             if vec.ndim != 1:
                 raise ValueError(f"CV_MTMC_001: embedding must be 1-D, got shape {vec.shape}")
+            if vec.dtype in (np.float32, np.float64):
+                return np.ascontiguousarray(vec)
             return np.ascontiguousarray(vec, dtype=np.float32)
         if isinstance(vec, (str, bytes)):
             raise ValueError("CV_MTMC_001: embedding must be a numeric 1-D sequence")
