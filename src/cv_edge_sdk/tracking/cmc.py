@@ -18,6 +18,9 @@ class CMCConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     downscale: float = Field(default=0.5, gt=0.0, le=1.0)
+    max_width: int = Field(default=480, ge=64)
+    static_mad_thres: float = Field(default=0.35, ge=0.0)
+    median_flow_skip_px: float = Field(default=0.20, ge=0.0)
     max_corners: int = Field(default=200, ge=10)
     quality_level: float = Field(default=0.01, gt=0.0, lt=1.0)
     min_distance: float = Field(default=12.0, gt=0.0)
@@ -62,6 +65,9 @@ class SparseFlowCMC:
         self.config = config if config is not None else CMCConfig()
         self._prev_gray: np.ndarray | None = None
         self._prev_bg_mask: np.ndarray | None = None
+        self._mask_slot_a: np.ndarray | None = None
+        self._mask_slot_b: np.ndarray | None = None
+        self._use_mask_b = False
         self._prev_shape: tuple[int, int] | None = None
         self._prev_frame_id: int | None = None
         self._prev_ts_ms: int | None = None
@@ -71,6 +77,7 @@ class SparseFlowCMC:
         """Reset temporal frame history."""
         self._prev_gray = None
         self._prev_bg_mask = None
+        self._use_mask_b = False
         self._prev_shape = None
         self._prev_frame_id = None
         self._prev_ts_ms = None
@@ -86,6 +93,7 @@ class SparseFlowCMC:
     ) -> None:
         self._prev_gray = gray
         self._prev_bg_mask = curr_mask
+        self._use_mask_b = not self._use_mask_b
         self._prev_shape = shape
         self._prev_frame_id = frame_id
         self._prev_ts_ms = ts_ms
@@ -107,8 +115,8 @@ class SparseFlowCMC:
 
         cfg = self.config
         h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
-        sw = max(8, int(round(w * cfg.downscale)))
-        sh = max(8, int(round(h * cfg.downscale)))
+        sw = min(cfg.max_width, max(8, int(round(w * cfg.downscale))))
+        sh = max(8, int(round(h * (sw / float(w)))))
         scale_x = sw / float(w)
         scale_y = sh / float(h)
 
@@ -120,7 +128,13 @@ class SparseFlowCMC:
             resized = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
             gray = _to_gray(resized, cv2)
 
-        curr_mask = np.full((sh, sw), 255, dtype=np.uint8)
+        slot_attr = "_mask_slot_b" if self._use_mask_b else "_mask_slot_a"
+        curr_mask = getattr(self, slot_attr)
+        if curr_mask is None or curr_mask.shape != (sh, sw):
+            curr_mask = np.full((sh, sw), 255, dtype=np.uint8)
+            setattr(self, slot_attr, curr_mask)
+        else:
+            curr_mask.fill(255)
         if mask_boxes:
             margin_x = cfg.mask_margin_px * scale_x
             margin_y = cfg.mask_margin_px * scale_y
@@ -159,6 +173,13 @@ class SparseFlowCMC:
             self._store_state(gray, curr_mask, (h, w), frame_id, ts_ms)
             self.last_fallback_reason = "gap_exceeded"
             return _identity_warp()
+
+        if cfg.static_mad_thres > 0.0:
+            mad = float(cv2.mean(cv2.absdiff(self._prev_gray[::2, ::2], gray[::2, ::2]))[0])
+            if mad < cfg.static_mad_thres:
+                # Keep _prev_gray pinned to reference frame so slow pans never drift unboundedly.
+                self.last_fallback_reason = "static_mad_skip"
+                return _identity_warp()
 
         pts_prev = cv2.goodFeaturesToTrack(
             self._prev_gray,
@@ -209,6 +230,13 @@ class SparseFlowCMC:
             self._store_state(gray, curr_mask, (h, w), frame_id, ts_ms)
             self.last_fallback_reason = "insufficient_tracked_points"
             return _identity_warp()
+
+        if cfg.median_flow_skip_px > 0.0:
+            disp = np.hypot(p1[:, 0] - p0[:, 0], p1[:, 1] - p0[:, 1])
+            if float(np.median(disp)) < cfg.median_flow_skip_px:
+                self._store_state(gray, curr_mask, (h, w), frame_id, ts_ms)
+                self.last_fallback_reason = "median_flow_static"
+                return _identity_warp()
 
         ransac_res: tuple[Any, Any] = cv2.estimateAffinePartial2D(
             p0,
