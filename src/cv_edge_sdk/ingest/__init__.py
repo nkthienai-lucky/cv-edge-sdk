@@ -1,8 +1,14 @@
 """Media ingest protocols, OpenCV/FFmpeg NVDEC sources, and MotionGate."""
 
+from cv_edge_sdk.ingest.ffmpeg_cpu import (
+    FFmpegCpuSource,
+    SharedCpuBatchFrame,
+    SharedCpuFFmpegMultiSource,
+)
 from cv_edge_sdk.ingest.ffmpeg_nvdec import FFmpegNvdecSource
 from cv_edge_sdk.ingest.gpu_motion_gate import GpuMotionGate
 from cv_edge_sdk.ingest.motion_gate import (
+    BatchCpuMotionGate,
     MotionGate,
     MotionGateConfig,
     MotionGateDecision,
@@ -16,18 +22,24 @@ from cv_edge_sdk.ingest.protocol import (
     VideoFrame,
     VideoSourceProtocol,
     probe_video_stream,
+    probe_video_stream_batch,
 )
 
 __all__ = [
+    "BatchCpuMotionGate",
+    "FFmpegCpuSource",
     "FFmpegNvdecSource",
     "GpuMotionGate",
     "MotionGate",
     "MotionGateConfig",
     "MotionGateDecision",
     "OpenCvVideoSource",
+    "SharedCpuBatchFrame",
+    "SharedCpuFFmpegMultiSource",
     "VideoFrame",
     "VideoSourceProtocol",
     "ZeroCopyNvdecMultiSource",
     "is_zero_copy_nvdec_available",
     "probe_video_stream",
+    "probe_video_stream_batch",
 ]

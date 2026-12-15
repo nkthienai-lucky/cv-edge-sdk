@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
 import random
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -23,6 +25,15 @@ def is_live_stream_uri(source_uri: str | Path) -> bool:
     return lowered.startswith(("rtsp://", "rtsps://", "http://", "https://"))
 
 
+_CAPTURE_ENV_LOCK = threading.Lock()
+
+
+def _merge_capture_threads(existing: str | None, threads: int) -> str:
+    parts = [p for p in (existing or "").split("|") if p and not p.startswith("threads;")]
+    parts.append(f"threads;{threads}")
+    return "|".join(parts)
+
+
 class OpenCvVideoSource:
     """VideoSourceProtocol implementation backed by cv2.VideoCapture."""
 
@@ -36,6 +47,7 @@ class OpenCvVideoSource:
         max_reconnects: int = 3,
         base_backoff_sec: float = 0.2,
         max_backoff_sec: float = 5.0,
+        ffmpeg_threads: int = 1,
         logger: StructuredLogger | None = None,
         registry: ErrorRegistry | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -48,6 +60,7 @@ class OpenCvVideoSource:
         self._max_reconnects = max(0, int(max_reconnects))
         self._base_backoff_sec = max(0.0, float(base_backoff_sec))
         self._max_backoff_sec = max(self._base_backoff_sec, float(max_backoff_sec))
+        self._ffmpeg_threads = max(0, int(ffmpeg_threads))
         self._logger = logger
         self._registry = registry
         self._sleep_fn = sleep_fn
@@ -77,7 +90,21 @@ class OpenCvVideoSource:
         return self._active_kind
 
     def _open_capture(self) -> None:
-        cap = cv2.VideoCapture(self._raw_uri)
+        if self._ffmpeg_threads > 0:
+            with _CAPTURE_ENV_LOCK:
+                prev_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = _merge_capture_threads(
+                    prev_opts, self._ffmpeg_threads
+                )
+                try:
+                    cap = cv2.VideoCapture(self._raw_uri)
+                finally:
+                    if prev_opts is None:
+                        os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+                    else:
+                        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = prev_opts
+        else:
+            cap = cv2.VideoCapture(self._raw_uri)
         if not cap.isOpened():
             cap.release()
             raise AppError(
