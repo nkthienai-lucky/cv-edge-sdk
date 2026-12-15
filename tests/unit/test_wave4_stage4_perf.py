@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from cv_edge_sdk import __version__
 from cv_edge_sdk.reid.gallery import VectorGallery
@@ -74,7 +75,36 @@ def test_overlay_hub_and_sqlite_wal_pragmas(tmp_path: Path) -> None:
         assert mem_db.fetchone("SELECT id FROM t") == (1,)
 
 
+def test_python_vector_gallery_search_batch() -> None:
+    rng = np.random.default_rng(123)
+    dim = 64
+    vecs = rng.normal(size=(8, dim)).astype(np.float32)
+
+    g_py = VectorGallery(dim=dim, max_entries=6, backend="python")
+    for idx in range(8):
+        g_py.upsert(
+            uid=f"u{idx}",
+            global_id=f"g{idx // 2}",
+            camera_id=f"cam{idx % 3}",
+            class_label="car",
+            t_start_ms=idx * 100,
+            t_end_ms=idx * 100 + 50,
+            emb=vecs[idx],
+            alt_emb=vecs[(idx + 1) % 8] if idx % 2 == 0 else None,
+            part_vis=(1.0, 1.0) if idx % 3 != 0 else (0.2, 1.0),
+            exact_key=f"K{idx}" if idx % 4 == 0 else None,
+        )
+
+    assert len(g_py) == 6
+    assert g_py.search_batch(np.zeros((0, dim), dtype=np.float32)) == []
+    q_batch = np.stack([vecs[5], vecs[7]], axis=0)
+    res_py = g_py.search_batch(q_batch, top_k=3, part_vis_q=[(1.0, 1.0), (0.3, 1.0)])
+    assert len(res_py) == 2
+    assert all(len(r) == 3 for r in res_py)
+
+
 def test_vector_gallery_soa_batch_rebind_and_quantized() -> None:
+    pytest.importorskip("cv_edge_sdk_rs")
     rng = np.random.default_rng(123)
     dim = 64
     vecs = rng.normal(size=(8, dim)).astype(np.float32)
