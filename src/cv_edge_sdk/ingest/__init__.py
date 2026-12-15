@@ -1,6 +1,7 @@
 """Media ingest protocols, OpenCV/FFmpeg NVDEC sources, and MotionGate."""
 
 from cv_edge_sdk.ingest.ffmpeg_nvdec import FFmpegNvdecSource
+from cv_edge_sdk.ingest.gpu_motion_gate import GpuMotionGate
 from cv_edge_sdk.ingest.motion_gate import (
     MotionGate,
     MotionGateConfig,
@@ -19,6 +20,7 @@ from cv_edge_sdk.ingest.protocol import (
 
 __all__ = [
     "FFmpegNvdecSource",
+    "GpuMotionGate",
     "MotionGate",
     "MotionGateConfig",
     "MotionGateDecision",

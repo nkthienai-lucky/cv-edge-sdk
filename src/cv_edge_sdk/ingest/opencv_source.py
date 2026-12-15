@@ -86,6 +86,8 @@ class OpenCvVideoSource:
                 details={"source_uri": self._safe_uri},
                 registry=self._registry,
             )
+        if self._is_live:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         raw_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         raw_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         raw_fps = float(cap.get(cv2.CAP_PROP_FPS))
@@ -99,7 +101,17 @@ class OpenCvVideoSource:
             )
         self._fps = raw_fps if (math.isfinite(raw_fps) and 0.0 < raw_fps <= 1000.0) else 30.0
         if self._target_size is not None:
-            self._width, self._height = int(self._target_size[0]), int(self._target_size[1])
+            tw, th = int(self._target_size[0]), int(self._target_size[1])
+            if tw <= 0 and th <= 0:
+                cap.release()
+                raise ValueError(
+                    f"Invalid target_size {self._target_size}; at least one dimension must be > 0"
+                )
+            if tw > 0 and th <= 0:
+                th = max(2, int(round(raw_h * (tw / raw_w))) & ~1)
+            elif th > 0 and tw <= 0:
+                tw = max(2, int(round(raw_w * (th / raw_h))) & ~1)
+            self._width, self._height = tw, th
         else:
             self._width, self._height = raw_w, raw_h
         self._cap = cap

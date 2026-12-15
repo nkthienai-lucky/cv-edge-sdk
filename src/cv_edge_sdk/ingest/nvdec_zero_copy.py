@@ -6,12 +6,16 @@ import contextlib
 import fcntl
 import importlib.util
 import os
+import random
 import tempfile
+import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from cv_edge_sdk.inference.nv12_triton import nv12_to_rgb_chw
+from cv_edge_sdk.inference.nv12_triton import nv12_resize_gpu, nv12_to_rgb_chw
+from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
 from cv_edge_sdk.observability.logging import StructuredLogger
 
 
@@ -30,7 +34,7 @@ def is_zero_copy_nvdec_available() -> bool:
 
 
 class ZeroCopyNvdecMultiSource:
-    """Decode N streams via NVDEC into CUDA NV12 or RGBP tensors (zero host<->device copies)."""
+    """Decode N streams via NVDEC into preallocated CUDA ring buffers (zero host copies)."""
 
     is_cuda_zero_copy: bool = True
 
@@ -43,6 +47,10 @@ class ZeroCopyNvdecMultiSource:
         loop_sources: bool = False,
         device_id: int = 0,
         buffer_size: int = 2,
+        ring_slots: int = 3,
+        rtsp_reconnect_max_attempts: int = 5,
+        rtsp_reconnect_backoff_sec: float = 0.5,
+        max_rtsp_backoff_sec: float = 10.0,
         use_nv12_native: bool = True,
         logger: StructuredLogger | None = None,
     ) -> None:
@@ -51,20 +59,36 @@ class ZeroCopyNvdecMultiSource:
         self._logger = logger or StructuredLogger("nvdec_zero_copy")
         self._cam_ids = [str(cid) for cid, _ in streams]
         self._uris = [str(uri) for _, uri in streams]
-        self._width = max(64, int(target_width))
-        self._height = max(48, int(target_height))
-        self._loop_sources = bool(loop_sources)
-        self._device_id = int(device_id)
-        self._buffer_size = max(2, int(buffer_size))
+        self._is_live = [is_live_stream_uri(uri) for uri in self._uris]
         self._use_nv12_native = (
             bool(use_nv12_native) and importlib.util.find_spec("triton") is not None
         )
+        raw_w = max(64, int(target_width))
+        raw_h = max(48, int(target_height))
+        if self._use_nv12_native:
+            raw_w = raw_w & ~1
+            raw_h = raw_h & ~1
+        self._width = raw_w
+        self._height = raw_h
+        self._loop_sources = bool(loop_sources)
+        self._device_id = int(device_id)
+        self._buffer_size = max(2, int(buffer_size))
+        self._ring_slots = max(2, int(ring_slots))
+        self._max_rtsp_reconnects = max(0, int(rtsp_reconnect_max_attempts))
+        self._base_rtsp_backoff_sec = max(0.05, float(rtsp_reconnect_backoff_sec))
+        self._max_rtsp_backoff_sec = max(self._base_rtsp_backoff_sec, float(max_rtsp_backoff_sec))
 
         import PyNvVideoCodec as nvc
         import torch
 
         self._torch: Any = torch
         self._nvc: Any = nvc
+        try:
+            import torch.nn.functional as f_mod
+
+            self._torch_f: Any = f_mod
+        except Exception:
+            self._torch_f = None
 
         # Keep PyTorch's CUDA primary context active so all N decoders share one GPU context
         # with TensorRT without per-stream cuCtxCreate VRAM bloat.
@@ -78,6 +102,18 @@ class ZeroCopyNvdecMultiSource:
         self._fps_by_cam: dict[str, float] = {}
         self._dur_by_cam: dict[str, float] = {}
         self._src_wh: list[tuple[int, int]] = []
+        self._reconnect_lock = threading.Lock()
+        self._reconnect_threads: dict[int, threading.Thread] = {}
+        self._pending_decoders: dict[int, Any] = {}
+        self._reconnect_attempts: list[int] = [0] * len(self._cam_ids)
+        self._next_reconnect_ts: list[float] = [0.0] * len(self._cam_ids)
+        self._decode_stream: Any = None
+        self._slot_events: list[Any] = []
+        self._ring_nv12: list[Any] = []
+        self._ready_event: Any = None
+        self._has_ready_event = False
+        self._slot_idx = 0
+        self._last_slot_idx: int | None = None
         try:
             for cid, uri in zip(self._cam_ids, self._uris, strict=True):
                 dec = self._open_decoder(uri)
@@ -98,10 +134,27 @@ class ZeroCopyNvdecMultiSource:
             self.close()
             raise
 
-        self._cam_frame_idx: list[int] = [0] * len(self._cam_ids)
-        self._decode_stream: Any = torch.cuda.Stream(device=self._device_id)
-        self._ready_event: Any = torch.cuda.Event()
+        n_cams = len(self._cam_ids)
+        self._cam_frame_idx: list[int] = [0] * n_cams
+        self._decode_stream = torch.cuda.Stream(device=self._device_id)
+        self._slot_events = [torch.cuda.Event() for _ in range(self._ring_slots)]
+        self._ready_event = self._slot_events[0]
         self._has_ready_event = False
+        self._slot_idx = 0
+        self._last_slot_idx = None
+
+        self._ring_nv12 = []
+        if self._use_nv12_native and hasattr(torch, "empty") and hasattr(torch, "uint8"):
+            exp_h = (self._height * 3) // 2
+            device_str = f"cuda:{self._device_id}"
+            self._ring_nv12 = [
+                torch.empty(
+                    (n_cams, exp_h, self._width),
+                    dtype=torch.uint8,
+                    device=device_str,
+                )
+                for _ in range(self._ring_slots)
+            ]
 
     def _open_decoder(self, uri: str) -> Any:
         color_type = (
@@ -126,6 +179,65 @@ class ZeroCopyNvdecMultiSource:
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
+    def _schedule_live_reconnect(self, cam_i: int) -> None:
+        if self._closed:
+            return
+        with self._reconnect_lock:
+            existing = self._reconnect_threads.get(cam_i)
+            if existing is not None and existing.is_alive():
+                return
+            if self._reconnect_attempts[cam_i] >= self._max_rtsp_reconnects:
+                self._eos_cams.add(cam_i)
+                return
+            now = time.monotonic()
+            if now < self._next_reconnect_ts[cam_i]:
+                return
+            attempt = self._reconnect_attempts[cam_i]
+            self._reconnect_attempts[cam_i] = attempt + 1
+            delay = min(
+                self._max_rtsp_backoff_sec,
+                self._base_rtsp_backoff_sec * (2**attempt) * (0.5 + 0.5 * random.random()),
+            )
+            self._next_reconnect_ts[cam_i] = now + delay
+            cid = self._cam_ids[cam_i]
+            uri = self._uris[cam_i]
+            old_dec = self._decoders[cam_i]
+            self._decoders[cam_i] = None
+
+            def _worker() -> None:
+                if old_dec is not None:
+                    with contextlib.suppress(Exception):
+                        old_dec.end()
+                if self._closed:
+                    return
+                try:
+                    new_dec = self._open_decoder(uri)
+                except Exception as exc:
+                    self._logger.warning(
+                        "nvdec_live_reconnect_failed",
+                        cam_id=cid,
+                        context={"attempt": attempt + 1, "error": str(exc)},
+                    )
+                    with self._reconnect_lock:
+                        if self._reconnect_attempts[cam_i] >= self._max_rtsp_reconnects:
+                            self._eos_cams.add(cam_i)
+                    return
+                with self._reconnect_lock:
+                    if bool(getattr(self, "_closed", False)):
+                        with contextlib.suppress(Exception):
+                            new_dec.end()
+                        return
+                    self._pending_decoders[cam_i] = new_dec
+                    self._reconnect_attempts[cam_i] = 0
+
+            t = threading.Thread(
+                target=_worker,
+                daemon=True,
+                name=f"cv-edge-nvdec-reconn-{cam_i}",
+            )
+            self._reconnect_threads[cam_i] = t
+            t.start()
+
     @property
     def width_by_cam(self) -> dict[str, tuple[int, int]]:
         return {cid: (self._width, self._height) for cid in self._cam_ids}
@@ -138,6 +250,68 @@ class ZeroCopyNvdecMultiSource:
     def last_ready_event(self) -> Any | None:
         return self._ready_event if self._has_ready_event else None
 
+    @property
+    def last_packed_nv12(self) -> Any | None:
+        """Return the active ring slot tensor ``(N, H*3//2, W)`` for batched Triton/MotionGate."""
+        if not self._ring_nv12 or self._last_slot_idx is None:
+            return None
+        return self._ring_nv12[self._last_slot_idx]
+
+    def _copy_frame_to_slot(
+        self,
+        raw_t: Any,
+        cam_i: int,
+        slot_buf: Any | None,
+    ) -> Any:
+        torch = self._torch
+        if raw_t.ndim == 2:
+            exp_h = (self._height * 3) // 2
+            if slot_buf is not None and hasattr(slot_buf[cam_i], "copy_"):
+                dst = slot_buf[cam_i]
+                if int(raw_t.shape[0]) == exp_h and int(raw_t.shape[1]) == self._width:
+                    dst.copy_(raw_t, non_blocking=True)
+                    return dst
+                return nv12_resize_gpu(raw_t, dst)
+            if int(raw_t.shape[0]) == exp_h and int(raw_t.shape[1]) == self._width:
+                return raw_t.clone()
+            f_mod = self._torch_f
+            if f_mod is None:
+                import torch.nn.functional as torch_f
+
+                f_mod = torch_f
+            rgb_f = nv12_to_rgb_chw(raw_t, scale=1.0, dtype=torch.float32)
+            return (
+                f_mod.interpolate(
+                    rgb_f.unsqueeze(0),
+                    size=(self._height, self._width),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                .squeeze(0)
+                .clamp(0.0, 255.0)
+                .to(dtype=torch.uint8)
+            )
+        if raw_t.ndim == 3 and raw_t.shape[0] == 3:
+            h_cur, w_cur = int(raw_t.shape[1]), int(raw_t.shape[2])
+            if w_cur != self._width or h_cur != self._height:
+                f_mod = self._torch_f
+                if f_mod is None:
+                    import torch.nn.functional as torch_f
+
+                    f_mod = torch_f
+                return (
+                    f_mod.interpolate(
+                        raw_t.unsqueeze(0).to(dtype=torch.float32),
+                        size=(self._height, self._width),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    .squeeze(0)
+                    .to(dtype=torch.uint8)
+                )
+            return raw_t.clone()
+        return raw_t.clone()
+
     def read_batch(
         self,
         *,
@@ -146,15 +320,27 @@ class ZeroCopyNvdecMultiSource:
         """Read next synchronized multi-camera batch ``(cuda_tensor_by_cam, clip_t_by_cam)``.
 
         When ``loop_sources=False``, per-camera EOF emits ``None`` for that camera while
-        active cameras continue decoding; returns ``None`` only once every camera ends.
+        active cameras continue decoding; returns ``None`` once every camera ends.
         """
         if self._closed:
             return None
         n_cams = len(self._cam_ids)
-        if len(self._eos_cams) >= n_cams:
-            return None
+        with self._reconnect_lock:
+            if len(self._eos_cams) >= n_cams and not self._pending_decoders:
+                return None
+            if self._pending_decoders:
+                for cam_i, new_dec in self._pending_decoders.items():
+                    self._decoders[cam_i] = new_dec
+                    self._eos_cams.discard(cam_i)
+                self._pending_decoders.clear()
+            eos_snapshot = set(self._eos_cams)
 
         torch = self._torch
+        slot = self._slot_idx
+        self._slot_idx = (slot + 1) % self._ring_slots
+        slot_buf = self._ring_nv12[slot] if self._ring_nv12 else None
+        slot_event = self._slot_events[slot] if self._ring_nv12 else self._slot_events[0]
+
         frames: dict[str, Any] = {}
         clip_t: dict[str, float] = {}
         decoded_any = False
@@ -164,13 +350,18 @@ class ZeroCopyNvdecMultiSource:
                 zip(self._cam_ids, self._uris, self._decoders, strict=True)
             ):
                 fps = max(1.0, self._fps_by_cam[cid])
-                if cam_i in self._eos_cams:
+                if cam_i in eos_snapshot:
                     frames[cid] = None
                     clip_t[cid] = float(self._cam_frame_idx[cam_i]) / fps
                     continue
 
                 if dec is None:
-                    self._eos_cams.add(cam_i)
+                    if self._is_live[cam_i] and not self._loop_sources:
+                        self._schedule_live_reconnect(cam_i)
+                    else:
+                        with self._reconnect_lock:
+                            self._eos_cams.add(cam_i)
+                        eos_snapshot.add(cam_i)
                     frames[cid] = None
                     clip_t[cid] = float(self._cam_frame_idx[cam_i]) / fps
                     continue
@@ -178,7 +369,12 @@ class ZeroCopyNvdecMultiSource:
                 frs = dec.get_batch_frames(1)
                 if not frs:
                     if not self._loop_sources:
-                        self._eos_cams.add(cam_i)
+                        if self._is_live[cam_i] and self._max_rtsp_reconnects > 0:
+                            self._schedule_live_reconnect(cam_i)
+                        else:
+                            with self._reconnect_lock:
+                                self._eos_cams.add(cam_i)
+                            eos_snapshot.add(cam_i)
                         frames[cid] = None
                         clip_t[cid] = float(self._cam_frame_idx[cam_i]) / fps
                         continue
@@ -204,7 +400,9 @@ class ZeroCopyNvdecMultiSource:
                             self._decoders[cam_i] = None
                             frs = []
                     if not frs:
-                        self._eos_cams.add(cam_i)
+                        with self._reconnect_lock:
+                            self._eos_cams.add(cam_i)
+                        eos_snapshot.add(cam_i)
                         frames[cid] = None
                         clip_t[cid] = float(self._cam_frame_idx[cam_i]) / fps
                         continue
@@ -214,61 +412,24 @@ class ZeroCopyNvdecMultiSource:
                     frames[cid] = None
                 else:
                     raw_t = torch.from_dlpack(frs[0])
-                    if raw_t.ndim == 2:
-                        exp_h = (self._height * 3) // 2
-                        if int(raw_t.shape[0]) == exp_h and int(raw_t.shape[1]) == self._width:
-                            out_t = raw_t.clone()
-                        else:
-                            import torch.nn.functional as f_mod
-
-                            rgb_f = nv12_to_rgb_chw(raw_t, scale=1.0, dtype=torch.float32)
-                            out_t = (
-                                f_mod.interpolate(
-                                    rgb_f.unsqueeze(0),
-                                    size=(self._height, self._width),
-                                    mode="bilinear",
-                                    align_corners=False,
-                                )
-                                .squeeze(0)
-                                .clamp(0.0, 255.0)
-                                .to(dtype=torch.uint8)
-                            )
-                    elif raw_t.ndim == 3 and raw_t.shape[0] == 3:
-                        _, h_cur, w_cur = (
-                            int(raw_t.shape[0]),
-                            int(raw_t.shape[1]),
-                            int(raw_t.shape[2]),
-                        )
-                        if w_cur != self._width or h_cur != self._height:
-                            import torch.nn.functional as f_mod
-
-                            out_t = (
-                                f_mod.interpolate(
-                                    raw_t.unsqueeze(0).to(dtype=torch.float32),
-                                    size=(self._height, self._width),
-                                    mode="bilinear",
-                                    align_corners=False,
-                                )
-                                .squeeze(0)
-                                .to(dtype=torch.uint8)
-                            )
-                        else:
-                            out_t = raw_t.clone()
-                    else:
-                        out_t = raw_t.clone()
-                    frames[cid] = out_t
+                    frames[cid] = self._copy_frame_to_slot(raw_t, cam_i, slot_buf)
 
                 cam_fi = self._cam_frame_idx[cam_i]
                 self._cam_frame_idx[cam_i] = cam_fi + 1
                 clip_t[cid] = float(cam_fi) / fps
 
             if decoded_any:
-                # Record event on decode stream so TRT/ReID wait GPU-side without stream 0.
-                self._ready_event.record(self._decode_stream)
+                # Per-slot CUDA event eliminates prefetch races across queued batches.
+                slot_event.record(self._decode_stream)
+                self._ready_event = slot_event
                 self._has_ready_event = True
+                self._last_slot_idx = slot
 
-        if not decoded_any and len(self._eos_cams) >= n_cams:
-            return None
+        if not decoded_any:
+            with self._reconnect_lock:
+                all_eos = len(self._eos_cams) >= n_cams and not self._pending_decoders
+            if all_eos:
+                return None
         return frames, clip_t
 
     def __enter__(self) -> ZeroCopyNvdecMultiSource:
@@ -278,14 +439,29 @@ class ZeroCopyNvdecMultiSource:
         self.close()
 
     def close(self) -> None:
-        """Stop all NVDEC ThreadedDecoder workers cleanly."""
+        """Stop all NVDEC ThreadedDecoder workers and background reconnect threads cleanly."""
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        with self._reconnect_lock:
+            threads = list(self._reconnect_threads.values())
+            self._reconnect_threads.clear()
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=2.0)
+        with self._reconnect_lock:
+            for dec in self._pending_decoders.values():
+                if dec is not None:
+                    with contextlib.suppress(Exception):
+                        dec.end()
+            self._pending_decoders.clear()
         for dec in self._decoders:
             if dec is not None:
                 with contextlib.suppress(Exception):
                     dec.end()
         self._decoders.clear()
+        self._ring_nv12.clear()
+        self._slot_events.clear()
         self._has_ready_event = False
+        self._last_slot_idx = None
         self._decode_stream = None
