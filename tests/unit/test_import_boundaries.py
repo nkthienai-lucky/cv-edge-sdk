@@ -10,12 +10,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCAN_DIRS = ("src", "tests", "eval", "ops")
 
 FORBIDDEN_ANYWHERE = {"ultralytics"}
-GPU_ISOLATED_MODULES = {"torch", "torchvision", "tensorrt"}
+GPU_ISOLATED_MODULES = {"torch", "torchvision", "tensorrt", "PyNvVideoCodec", "triton"}
 QDRANT_ISOLATED_MODULES = {"qdrant_client"}
 
 GPU_ALLOWED_FILES = {
     "src/cv_edge_sdk/inference/trt.py",
     "src/cv_edge_sdk/inference/multi_tensor.py",
+    "src/cv_edge_sdk/inference/nv12_triton.py",
+    "src/cv_edge_sdk/ingest/nvdec_zero_copy.py",
+    "src/cv_edge_sdk/reid/gpu_zero_copy.py",
     "src/cv_edge_sdk/export/trt_builder.py",
 }
 QDRANT_ALLOWED_FILES = {
