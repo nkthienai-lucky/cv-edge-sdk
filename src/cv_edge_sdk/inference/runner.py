@@ -14,7 +14,7 @@ import numpy as np
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 
 if TYPE_CHECKING:
-    from cv_edge_sdk.inference.openvino import OvInferencePrecision
+    from cv_edge_sdk.inference.openvino import OvInferencePrecision, OvPerformanceHint
 
 BackendName = Literal["onnx_cpu", "onnx_cuda", "openvino_cpu", "trt_fp16", "trt_int8"]
 
@@ -178,6 +178,11 @@ def create_tensor_runner(
     require_cuda: bool = False,
     cache_dir: Path | str | None = None,
     ov_inference_precision: OvInferencePrecision | None = None,
+    ov_performance_hint: OvPerformanceHint | None = None,
+    ov_num_streams: int | str | None = None,
+    ov_num_threads: int | None = None,
+    ov_enable_hyper_threading: bool | None = None,
+    ov_lazy_base_compile: bool = False,
     verify_sha256: bool = True,
     strict_meta: bool = False,
     registry: ErrorRegistry | None = None,
@@ -214,6 +219,11 @@ def create_tensor_runner(
             param_cap=param_cap,
             max_onnx_mb=max_onnx_mb,
             inference_precision=ov_inference_precision,
+            performance_hint=ov_performance_hint,
+            num_streams=ov_num_streams,
+            num_threads=ov_num_threads,
+            enable_hyper_threading=ov_enable_hyper_threading,
+            lazy_base_compile=ov_lazy_base_compile,
             registry=registry,
         )
     if backend in ("trt_fp16", "trt_int8"):

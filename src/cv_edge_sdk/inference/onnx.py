@@ -27,6 +27,7 @@ class OnnxTensorRunner:
         param_cap: int | None = None,
         max_onnx_mb: float | None = None,
         intra_op_num_threads: int | None = None,
+        inter_op_num_threads: int | None = None,
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._path = Path(model_path)
@@ -66,6 +67,8 @@ class OnnxTensorRunner:
             sess_opts.enable_mem_pattern = True
             if intra_op_num_threads is not None and intra_op_num_threads > 0:
                 sess_opts.intra_op_num_threads = int(intra_op_num_threads)
+            if inter_op_num_threads is not None and inter_op_num_threads > 0:
+                sess_opts.inter_op_num_threads = int(inter_op_num_threads)
             providers = (
                 ["CUDAExecutionProvider", "CPUExecutionProvider"]
                 if use_cuda

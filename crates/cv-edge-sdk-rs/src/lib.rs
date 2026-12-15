@@ -6,11 +6,15 @@ pub mod kalman;
 pub mod lsap;
 pub mod multicam;
 pub mod tracker;
+pub mod yolo_post;
 
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PySequence};
@@ -20,6 +24,7 @@ use kalman::KalmanConfig;
 use lsap::LsapScratch;
 use multicam::PyRustMultiCamEngine;
 use tracker::{DetectionInput, RustUnifiedTracker, TrackerConfig};
+use yolo_post::{decode_yolo_batch_slices, postprocess_pre_nms_boxes, SuppressionRules};
 
 pub(crate) type TrackOutputTuple = (
     i64,
@@ -1024,11 +1029,230 @@ fn solve_lsap(
     ))
 }
 
+fn extract_strict_i64_vec(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<i64>> {
+    let mut out = Vec::new();
+    for item in v.try_iter()? {
+        let item = item?;
+        out.push(extract_strict_i64(&item, name)?);
+    }
+    Ok(out)
+}
+
+fn parse_suppression_rules(d: &Bound<'_, PyDict>) -> PyResult<SuppressionRules> {
+    let def = SuppressionRules::default();
+    let compat_group: Vec<i64> = match d.get_item("compat_group")? {
+        Some(v) if !v.is_none() => extract_strict_i64_vec(&v, "compat_group")?,
+        _ => def.compat_group,
+    };
+    let carrier_cids: Vec<i64> = match d.get_item("carrier_cids")? {
+        Some(v) if !v.is_none() => extract_strict_i64_vec(&v, "carrier_cids")?,
+        _ => def.carrier_cids,
+    };
+    let child_cid: Option<i64> = match d.get_item("child_cid")? {
+        Some(v) if !v.is_none() => Some(extract_strict_i64(&v, "child_cid")?),
+        _ => None,
+    };
+    Ok(SuppressionRules {
+        same_class_iou_thres: dict_get_f64(
+            d,
+            "same_class_iou_thres",
+            def.same_class_iou_thres as f64,
+        )? as f32,
+        nested_iou_thres: dict_get_f64(d, "nested_iou_thres", def.nested_iou_thres as f64)? as f32,
+        nested_iomin_thres: dict_get_f64(d, "nested_iomin_thres", def.nested_iomin_thres as f64)?
+            as f32,
+        compat_group,
+        cross_group_iou_thres: dict_get_f64(
+            d,
+            "cross_group_iou_thres",
+            def.cross_group_iou_thres as f64,
+        )? as f32,
+        cross_group_nested_iou: dict_get_f64(
+            d,
+            "cross_group_nested_iou",
+            def.cross_group_nested_iou as f64,
+        )? as f32,
+        cross_group_nested_iomin: dict_get_f64(
+            d,
+            "cross_group_nested_iomin",
+            def.cross_group_nested_iomin as f64,
+        )? as f32,
+        carrier_cids,
+        child_cid,
+        carrier_min_conf: dict_get_f64(d, "carrier_min_conf", def.carrier_min_conf as f64)?
+            as f32,
+    })
+}
+
+type PackedYoloBatchTuple = (Py<PyArray2<f32>>, Py<PyArray1<i64>>, Vec<usize>);
+type PackedBoxesTuple = (Py<PyArray2<f32>>, Py<PyArray1<i64>>);
+
+fn pack_yolo_outputs<'py>(
+    py: Python<'py>,
+    per_frame: &[Vec<[f32; 6]>],
+) -> PyResult<PackedYoloBatchTuple> {
+    let mut total = 0_usize;
+    let mut offsets = Vec::with_capacity(per_frame.len() + 1);
+    offsets.push(0);
+    for frame_rows in per_frame {
+        total += frame_rows.len();
+        offsets.push(total);
+    }
+    let mut boxes_flat = Vec::with_capacity(total * 5);
+    let mut cids = Vec::with_capacity(total);
+    for frame_rows in per_frame {
+        for r in frame_rows {
+            boxes_flat.extend_from_slice(&r[0..5]);
+            cids.push(r[5] as i64);
+        }
+    }
+    let boxes_arr = if total == 0 {
+        PyArray2::<f32>::zeros(py, [0, 5], false)
+    } else {
+        PyArray1::from_vec(py, boxes_flat).reshape([total, 5])?
+    };
+    let cids_arr = PyArray1::from_vec(py, cids);
+    Ok((boxes_arr.unbind(), cids_arr.unbind(), offsets))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (raw_batch, scales, pad_xs, pad_ys, src_hs, src_ws, conf_thres=0.25, iou_thres=0.45, max_det=300, agnostic_nms=false, class_indices=None, remap_class_ids=false, conf_by_class=None, rules=None))]
+fn decode_yolo_batch_packed(
+    py: Python<'_>,
+    raw_batch: PyReadonlyArray3<'_, f32>,
+    scales: Vec<f32>,
+    pad_xs: Vec<f32>,
+    pad_ys: Vec<f32>,
+    src_hs: Vec<u32>,
+    src_ws: Vec<u32>,
+    conf_thres: f32,
+    iou_thres: f32,
+    max_det: usize,
+    agnostic_nms: bool,
+    class_indices: Option<Vec<i64>>,
+    remap_class_ids: bool,
+    conf_by_class: Option<Vec<f32>>,
+    rules: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PackedYoloBatchTuple> {
+    let shape = raw_batch.shape();
+    if shape.len() != 3 {
+        return Err(PyValueError::new_err("raw_batch must be 3D (B, R, C)"));
+    }
+    if !raw_batch.is_c_contiguous() {
+        return Err(PyValueError::new_err("raw_batch must be C-contiguous"));
+    }
+    let b = shape[0];
+    let rows = shape[1];
+    let cols = shape[2];
+    if scales.len() != b
+        || pad_xs.len() != b
+        || pad_ys.len() != b
+        || src_hs.len() != b
+        || src_ws.len() != b
+    {
+        return Err(PyValueError::new_err(
+            "scales/pad_xs/pad_ys/src_hs/src_ws lengths must equal batch size",
+        ));
+    }
+    let parsed_rules = match rules {
+        Some(d) => Some(parse_suppression_rules(d)?),
+        None => None,
+    };
+    let flat = raw_batch
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("raw_batch slice error: {e}")))?;
+    let per_frame = py.detach(|| {
+        decode_yolo_batch_slices(
+            flat,
+            b,
+            rows,
+            cols,
+            &scales,
+            &pad_xs,
+            &pad_ys,
+            &src_hs,
+            &src_ws,
+            conf_thres,
+            iou_thres,
+            max_det,
+            agnostic_nms,
+            class_indices.as_deref(),
+            remap_class_ids,
+            conf_by_class.as_deref(),
+            parsed_rules.as_ref(),
+        )
+    });
+    pack_yolo_outputs(py, &per_frame)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (boxes_xyxy, confs, cids, src_w, src_h, conf_by_class=None, default_conf=0.0, rules=None, max_det=300))]
+fn postprocess_boxes_packed(
+    py: Python<'_>,
+    boxes_xyxy: PyReadonlyArray2<'_, f32>,
+    confs: PyReadonlyArray1<'_, f32>,
+    cids: PyReadonlyArray1<'_, i64>,
+    src_w: u32,
+    src_h: u32,
+    conf_by_class: Option<Vec<f32>>,
+    default_conf: f32,
+    rules: Option<&Bound<'_, PyDict>>,
+    max_det: usize,
+) -> PyResult<PackedBoxesTuple> {
+    let bshape = boxes_xyxy.shape();
+    if bshape.len() != 2 || bshape[1] != 4 {
+        return Err(PyValueError::new_err("boxes_xyxy must have shape (N, 4)"));
+    }
+    if !boxes_xyxy.is_c_contiguous() || !confs.is_c_contiguous() || !cids.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "boxes_xyxy, confs, and cids must be C-contiguous",
+        ));
+    }
+    if confs.shape()[0] != bshape[0] || cids.shape()[0] != bshape[0] {
+        return Err(PyValueError::new_err(
+            "boxes_xyxy, confs, and cids lengths must match",
+        ));
+    }
+    let parsed_rules = match rules {
+        Some(d) => Some(parse_suppression_rules(d)?),
+        None => None,
+    };
+    let b_flat = boxes_xyxy
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("boxes slice error: {e}")))?;
+    let cf_flat = confs
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("confs slice error: {e}")))?;
+    let cd_flat = cids
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("cids slice error: {e}")))?;
+
+    let rows = py.detach(|| {
+        postprocess_pre_nms_boxes(
+            b_flat,
+            cf_flat,
+            cd_flat,
+            src_w,
+            src_h,
+            conf_by_class.as_deref(),
+            default_conf,
+            parsed_rules.as_ref(),
+            max_det,
+        )
+    });
+    let (boxes_arr, cids_arr, _) = pack_yolo_outputs(py, &[rows])?;
+    Ok((boxes_arr, cids_arr))
+}
+
 #[pymodule]
 fn cv_edge_sdk_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustUnifiedTracker>()?;
     m.add_class::<PyRustVectorGallery>()?;
     m.add_class::<PyRustMultiCamEngine>()?;
     m.add_function(wrap_pyfunction!(solve_lsap, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_yolo_batch_packed, m)?)?;
+    m.add_function(wrap_pyfunction!(postprocess_boxes_packed, m)?)?;
     Ok(())
 }

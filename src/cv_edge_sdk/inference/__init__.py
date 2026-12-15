@@ -1,5 +1,10 @@
 """Unified inference runners, sidecar metadata, and parameter budget checks."""
 
+from cv_edge_sdk.inference._preprocess import (
+    decode_yolo_batch_packed,
+    letterbox_bgr_into,
+    postprocess_boxes_packed,
+)
 from cv_edge_sdk.inference.budget import check_param_budget, count_onnx_params
 from cv_edge_sdk.inference.multi_tensor import (
     MultiBackendName,
@@ -46,13 +51,16 @@ __all__ = [
     "count_onnx_params",
     "create_multi_tensor_runner",
     "create_tensor_runner",
+    "decode_yolo_batch_packed",
     "is_triton_nv12_available",
+    "letterbox_bgr_into",
     "normalize_tensor_shape",
     "nv12_batch_letterbox_chw",
     "nv12_batch_to_rgb_scaled",
     "nv12_resize_gpu",
     "nv12_roi_crop_norm_gpu",
     "nv12_to_rgb_chw",
+    "postprocess_boxes_packed",
     "read_sidecar_meta",
     "sha256_file",
     "sidecar_meta_path",

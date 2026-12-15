@@ -161,6 +161,8 @@ class OnnxMultiTensorRunner:
         require_cuda: bool = False,
         verify_sha256: bool = True,
         strict_meta: bool = False,
+        intra_op_num_threads: int | None = None,
+        inter_op_num_threads: int | None = None,
         ort_mod: Any | None = None,
         registry: ErrorRegistry = DEFAULT_ERROR_REGISTRY,
     ) -> None:
@@ -198,6 +200,12 @@ class OnnxMultiTensorRunner:
             sess_opts = ort.SessionOptions() if hasattr(ort, "SessionOptions") else None
             kwargs: dict[str, Any] = {"providers": providers}
             if sess_opts is not None:
+                if hasattr(ort, "GraphOptimizationLevel"):
+                    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                if intra_op_num_threads is not None and intra_op_num_threads > 0:
+                    sess_opts.intra_op_num_threads = int(intra_op_num_threads)
+                if inter_op_num_threads is not None and inter_op_num_threads > 0:
+                    sess_opts.inter_op_num_threads = int(inter_op_num_threads)
                 kwargs["sess_options"] = sess_opts
             session = ort.InferenceSession(os.fspath(self._model_path), **kwargs)
             active_providers = (
