@@ -1506,6 +1506,87 @@ class UnifiedTracker:
             for r in rows
         ]
 
+    def update_arrays(
+        self,
+        boxes: np.ndarray,
+        scores: np.ndarray,
+        class_ids: np.ndarray,
+        frame_idx: int,
+        ts_ms: int,
+        frame_wh: tuple[int, int] | None = None,
+        affine_warp: np.ndarray | None = None,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        """Update tracker directly from NumPy arrays, bypassing per-detection Python boxing."""
+        b_raw = np.asarray(boxes, dtype=np.float32)
+        if b_raw.ndim != 2 or b_raw.shape[1] != 4:
+            raise AppError(
+                "CV_TRACK_001",
+                f"Expected boxes shape (N, 4), got {tuple(b_raw.shape)}",
+                registry=self._registry,
+            )
+        s_raw = np.asarray(scores, dtype=np.float32)
+        c_raw = np.asarray(class_ids, dtype=np.int64)
+        if (
+            s_raw.ndim != 1
+            or c_raw.ndim != 1
+            or len(s_raw) != len(b_raw)
+            or len(c_raw) != len(b_raw)
+        ):
+            raise AppError(
+                "CV_TRACK_001",
+                f"Shape mismatch: {b_raw.shape} vs {s_raw.shape}/{c_raw.shape}",
+                registry=self._registry,
+            )
+        b_arr = np.ascontiguousarray(b_raw, dtype=np.float32)
+        s_arr = np.ascontiguousarray(s_raw, dtype=np.float32)
+        c_arr = np.ascontiguousarray(c_raw, dtype=np.int64)
+        if self._backend_name != "python" and hasattr(self._impl, "update_arrays"):
+            warp_list = (
+                np.asarray(affine_warp, dtype=np.float64).tolist()
+                if affine_warp is not None
+                else None
+            )
+            try:
+                return tuple(
+                    self._impl.update_arrays(
+                        b_arr, s_arr, c_arr, frame_idx, ts_ms, frame_wh, warp_list
+                    )
+                )
+            except ValueError as exc:
+                raise AppError("CV_TRACK_001", str(exc), registry=self._registry) from exc
+
+        dets = [
+            RawDetection(
+                xyxy=(float(b[0]), float(b[1]), float(b[2]), float(b[3])),
+                conf=float(s),
+                class_id=int(c),
+            )
+            for b, s, c in zip(b_arr, s_arr, c_arr, strict=True)
+        ]
+        outs = self.update(dets, frame_idx, ts_ms, frame_wh=frame_wh, affine_warp=affine_warp)
+        m = len(outs)
+        return (
+            np.asarray([o.track_id for o in outs], dtype=np.int64),
+            np.asarray([o.xyxy for o in outs], dtype=np.float64).reshape((m, 4)),
+            np.asarray([o.conf for o in outs], dtype=np.float64),
+            np.asarray([o.class_id for o in outs], dtype=np.int64),
+            np.asarray([o.age_frames for o in outs], dtype=np.uintp),
+            np.asarray([o.time_since_update for o in outs], dtype=np.uintp),
+            np.asarray([o.hits for o in outs], dtype=np.uintp),
+            np.asarray([o.foot_xy for o in outs], dtype=np.float64).reshape((m, 2)),
+            np.asarray([o.is_occluded for o in outs], dtype=bool),
+        )
+
     def predict_only(
         self,
         frame_idx: int,

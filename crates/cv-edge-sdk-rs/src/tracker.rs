@@ -1,13 +1,13 @@
 //! Taxonomy-agnostic UnifiedTracker matching PythonUnifiedTracker to <= 1e-9.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
-use crate::cbiou::{box_iomin_raw, box_iou_raw, compute_biou_matrix};
+use crate::cbiou::{box_iomin_raw, box_iou_raw, compute_biou_flat_into};
 use crate::kalman::{
     initiate_kalman, predict_kalman, state_to_xyxy, update_kalman, warp_kalman_state, KalmanConfig,
     KalmanState,
 };
-use crate::lsap::linear_match;
+use crate::lsap::LsapScratch;
 
 #[derive(Clone, Debug)]
 pub struct TrackerConfig {
@@ -205,6 +205,116 @@ pub struct ClosedTrackRecord {
 }
 
 #[derive(Clone, Debug)]
+struct SmallClassVotes {
+    inline_len: usize,
+    inline: [(i64, f64); 4],
+    overflow: Vec<(i64, f64)>,
+}
+
+impl SmallClassVotes {
+    #[inline]
+    fn new_single(cid: i64, score: f64) -> Self {
+        let mut inline = [(0_i64, 0.0_f64); 4];
+        inline[0] = (cid, score);
+        Self {
+            inline_len: 1,
+            inline,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn decay_all(&mut self, decay: f64) {
+        for item in &mut self.inline[..self.inline_len] {
+            item.1 *= decay;
+        }
+        for item in &mut self.overflow {
+            item.1 *= decay;
+        }
+    }
+
+    #[inline]
+    fn add_vote(&mut self, cid: i64, weight: f64) {
+        for item in &mut self.inline[..self.inline_len] {
+            if item.0 == cid {
+                item.1 += weight;
+                return;
+            }
+        }
+        for item in &mut self.overflow {
+            if item.0 == cid {
+                item.1 += weight;
+                return;
+            }
+        }
+        if self.inline_len < 4 {
+            self.inline[self.inline_len] = (cid, weight);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push((cid, weight));
+        }
+    }
+
+    #[inline]
+    fn score_of(&self, cid: i64) -> f64 {
+        for &(k, v) in &self.inline[..self.inline_len] {
+            if k == cid {
+                return v;
+            }
+        }
+        for &(k, v) in &self.overflow {
+            if k == cid {
+                return v;
+            }
+        }
+        0.0
+    }
+
+    fn best_class_decayed(&self, cur_cls: i64) -> i64 {
+        let mut best_cls = cur_cls;
+        let mut best_score = self.score_of(best_cls);
+        if self.overflow.is_empty() {
+            let mut items = self.inline;
+            let n = self.inline_len;
+            items[..n].sort_by_key(|&(cid, _)| cid);
+            for &(cid, score) in &items[..n] {
+                if score > best_score + 1e-12 {
+                    best_score = score;
+                    best_cls = cid;
+                }
+            }
+        } else {
+            let mut all: Vec<(i64, f64)> = self.inline[..self.inline_len]
+                .iter()
+                .chain(self.overflow.iter())
+                .copied()
+                .collect();
+            all.sort_by_key(|&(cid, _)| cid);
+            for &(cid, score) in &all {
+                if score > best_score + 1e-12 {
+                    best_score = score;
+                    best_cls = cid;
+                }
+            }
+        }
+        best_cls
+    }
+
+    fn best_class_undecayed(&self, fallback_cls: i64) -> i64 {
+        let mut best_cls = fallback_cls;
+        let mut best_score = f64::NEG_INFINITY;
+        for &(cid, score) in self.inline[..self.inline_len].iter().chain(self.overflow.iter()) {
+            // Tie-break by lowest cid, matching ascending BTreeMap iteration.
+            if score > best_score || (score == best_score && cid < best_cls) {
+                best_score = score;
+                best_cls = cid;
+            }
+        }
+        best_cls
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Tracklet {
     internal_id: i64,
     track_id: Option<i64>,
@@ -222,10 +332,28 @@ struct Tracklet {
     last_obs_frame: i64,
     last_obs_state: KalmanState,
     last_obs_xy: [f64; 2],
-    obs_history: Vec<(i64, f64, f64)>,
+    obs_history: [(i64, f64, f64); 3],
+    obs_len: u8,
     obs_vel_xy: [f64; 2],
-    class_votes: BTreeMap<i64, f64>,
+    class_votes: SmallClassVotes,
     confirmed_frames: usize,
+}
+
+#[derive(Default, Clone)]
+struct TrackerScratch {
+    lsap: LsapScratch,
+    trk_boxes: Vec<[f64; 4]>,
+    det_boxes: Vec<[f64; 4]>,
+    beta_a: Vec<f64>,
+    beta_b: Vec<f64>,
+    exp_a: Vec<[f64; 4]>,
+    exp_b: Vec<[f64; 4]>,
+    biou: Vec<f64>,
+    cost: Vec<f64>,
+    used_dets: Vec<bool>,
+    matched_trks: Vec<bool>,
+    drop_flags: Vec<bool>,
+    stage_pairs: Vec<(usize, usize)>,
 }
 
 fn perspective_scale(yc: f64, cfg: &TrackerConfig) -> f64 {
@@ -308,6 +436,7 @@ pub struct RustUnifiedTracker {
     closed: Vec<ClosedTrackRecord>,
     next_track_id: i64,
     next_internal_id: i64,
+    scratch: TrackerScratch,
 }
 
 impl RustUnifiedTracker {
@@ -318,6 +447,7 @@ impl RustUnifiedTracker {
             closed: Vec::new(),
             next_track_id: 1,
             next_internal_id: 1,
+            scratch: TrackerScratch::default(),
         }
     }
 
@@ -407,8 +537,10 @@ impl RustUnifiedTracker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn match_stage(
-        &self,
+    fn match_stage_with_scratch(
+        tracks: &[Tracklet],
+        cfg: &TrackerConfig,
+        scratch: &mut TrackerScratch,
         trk_indices: &[usize],
         det_indices: &[usize],
         dets: &[DetectionInput],
@@ -417,39 +549,54 @@ impl RustUnifiedTracker {
         frame_wh: Option<(i64, i64)>,
         use_perspective: bool,
         use_direction_gate: bool,
-    ) -> Vec<(usize, usize)> {
+    ) {
+        scratch.stage_pairs.clear();
         if trk_indices.is_empty() || det_indices.is_empty() {
-            return Vec::new();
+            return;
         }
-        let cfg = &self.config;
-        let trk_boxes: Vec<[f64; 4]> = trk_indices.iter().map(|&i| self.tracks[i].xyxy).collect();
-        let det_boxes: Vec<[f64; 4]> = det_indices.iter().map(|&j| dets[j].xyxy).collect();
+        scratch.trk_boxes.clear();
+        scratch.trk_boxes.extend(trk_indices.iter().map(|&i| tracks[i].xyxy));
+        scratch.det_boxes.clear();
+        scratch.det_boxes.extend(det_indices.iter().map(|&j| dets[j].xyxy));
 
-        let (beta_a, beta_b): (Vec<f64>, Vec<f64>) = if cfg.perspective_enabled && use_perspective {
-            (
-                trk_boxes
+        scratch.beta_a.clear();
+        scratch.beta_b.clear();
+        if cfg.perspective_enabled && use_perspective {
+            scratch.beta_a.extend(
+                scratch
+                    .trk_boxes
                     .iter()
-                    .map(|&b| perspective_beta_for_box(b, base_beta, frame_wh, cfg))
-                    .collect(),
-                det_boxes
+                    .map(|&b| perspective_beta_for_box(b, base_beta, frame_wh, cfg)),
+            );
+            scratch.beta_b.extend(
+                scratch
+                    .det_boxes
                     .iter()
-                    .map(|&b| perspective_beta_for_box(b, base_beta, frame_wh, cfg))
-                    .collect(),
-            )
+                    .map(|&b| perspective_beta_for_box(b, base_beta, frame_wh, cfg)),
+            );
         } else {
-            (
-                vec![base_beta; trk_boxes.len()],
-                vec![base_beta; det_boxes.len()],
-            )
-        };
+            scratch.beta_a.resize(scratch.trk_boxes.len(), base_beta);
+            scratch.beta_b.resize(scratch.det_boxes.len(), base_beta);
+        }
 
-        let biou = compute_biou_matrix(&trk_boxes, &det_boxes, &beta_a, &beta_b, cfg.half_expand);
+        compute_biou_flat_into(
+            &scratch.trk_boxes,
+            &scratch.det_boxes,
+            &scratch.beta_a,
+            &scratch.beta_b,
+            cfg.half_expand,
+            &mut scratch.exp_a,
+            &mut scratch.exp_b,
+            &mut scratch.biou,
+        );
+
         let n_t = trk_indices.len();
         let n_d = det_indices.len();
-        let mut cost = vec![vec![1e6_f64; n_d]; n_t];
+        scratch.cost.clear();
+        scratch.cost.resize(n_t * n_d, 1e6_f64);
 
         for (r, &ti) in trk_indices.iter().enumerate() {
-            let trk = &self.tracks[ti];
+            let trk = &tracks[ti];
             let [tx1, ty1, tx2, ty2] = trk.xyxy;
             let tw = (tx2 - tx1).max(1e-3);
             let th = (ty2 - ty1).max(1e-3);
@@ -484,6 +631,7 @@ impl RustUnifiedTracker {
                 )
             };
 
+            let row_offset = r * n_d;
             for (c, &dj) in det_indices.iter().enumerate() {
                 let det = &dets[dj];
                 if !classes_compatible(trk.class_id, det.class_id, cfg) {
@@ -494,7 +642,7 @@ impl RustUnifiedTracker {
                 } else {
                     min_biou.max(cfg.cross_class_min_biou)
                 };
-                let sim = biou[r][c];
+                let sim = scratch.biou[row_offset + c];
                 if cfg.require_positive_biou && sim <= 0.0 {
                     continue;
                 }
@@ -575,39 +723,47 @@ impl RustUnifiedTracker {
                     c_val
                 };
 
-                cost[r][c] = (1.0 - sim) + ocm_cost;
+                scratch.cost[row_offset + c] = (1.0 - sim) + ocm_cost;
             }
         }
 
-        linear_match(&cost, 1.0 + 2.0 * cfg.ocm_weight)
-            .into_iter()
-            .map(|(r, c)| (trk_indices[r], det_indices[c]))
-            .collect()
+        let matched = scratch.lsap.solve_flat(
+            &scratch.cost,
+            n_t,
+            n_d,
+            Some(1.0 + 2.0 * cfg.ocm_weight),
+        );
+        scratch
+            .stage_pairs
+            .extend(matched.iter().map(|&(r, c)| (trk_indices[r], det_indices[c])));
     }
 
-    fn apply_match(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn apply_match_on(
+        cfg: &TrackerConfig,
+        tracks: &mut [Tracklet],
+        next_track_id: &mut i64,
         trk_idx: usize,
         det: &DetectionInput,
         frame_idx: i64,
         ts_ms: i64,
         count_hit: bool,
     ) {
-        let cfg = &self.config;
+        let trk = &mut tracks[trk_idx];
         let conf_val = if cfg.kalman.nsa_inv_conf_var {
             det.conf.clamp(0.0, 1.0)
         } else {
             det.conf
         };
-        let was_lost = self.tracks[trk_idx].time_since_update > 1;
-        let gap = frame_idx - self.tracks[trk_idx].last_obs_frame;
+        let was_lost = trk.time_since_update > 1;
+        let gap = frame_idx - trk.last_obs_frame;
 
         if cfg.enable_oru
             && cfg.oru_obs_anchor_interp
             && gap >= 2
             && (!cfg.oru_require_lost || was_lost)
         {
-            let [ox1, oy1, ox2, oy2] = self.tracks[trk_idx].last_obs_xyxy;
+            let [ox1, oy1, ox2, oy2] = trk.last_obs_xyxy;
             let [dx1, dy1, dx2, dy2] = det.xyxy;
             let x0 = 0.5 * (ox1 + ox2);
             let y0 = 0.5 * (oy1 + oy2);
@@ -617,7 +773,7 @@ impl RustUnifiedTracker {
             let my = 0.5 * (dy1 + dy2);
             let mw = (dx2 - dx1).max(1.0);
             let mh = (dy2 - dy1).max(1.0);
-            let mut st_oru = self.tracks[trk_idx].last_obs_state.clone();
+            let mut st_oru = trk.last_obs_state.clone();
             let inv_gap = 1.0 / (gap as f64);
             for step_k in 1..gap {
                 let frac = (step_k as f64) * inv_gap;
@@ -635,10 +791,10 @@ impl RustUnifiedTracker {
                 st_oru = update_kalman(&st_oru, virt_box, conf_val, &cfg.kalman);
             }
             st_oru = predict_kalman(&st_oru, &cfg.kalman, false);
-            self.tracks[trk_idx].state = update_kalman(&st_oru, det.xyxy, conf_val, &cfg.kalman);
+            trk.state = update_kalman(&st_oru, det.xyxy, conf_val, &cfg.kalman);
         } else {
             if cfg.enable_oru && was_lost && gap > 1 {
-                let [ox1, oy1, ox2, oy2] = self.tracks[trk_idx].last_obs_xyxy;
+                let [ox1, oy1, ox2, oy2] = trk.last_obs_xyxy;
                 let [dx1, dy1, dx2, dy2] = det.xyxy;
                 let alpha = ((gap - 1) as f64) / (gap as f64);
                 let interp = [
@@ -647,101 +803,77 @@ impl RustUnifiedTracker {
                     ox2 + alpha * (dx2 - ox2),
                     oy2 + alpha * (dy2 - oy2),
                 ];
-                self.tracks[trk_idx].state = update_kalman(
-                    &self.tracks[trk_idx].state,
-                    interp,
-                    det.conf * 0.5,
-                    &cfg.kalman,
-                );
+                trk.state = update_kalman(&trk.state, interp, det.conf * 0.5, &cfg.kalman);
             }
-            self.tracks[trk_idx].state =
-                update_kalman(&self.tracks[trk_idx].state, det.xyxy, conf_val, &cfg.kalman);
+            trk.state = update_kalman(&trk.state, det.xyxy, conf_val, &cfg.kalman);
         }
 
         let min_box = cfg.kalman.min_box_size;
         let closed_stats = cfg.closed_track_confirmed_stats;
-        self.tracks[trk_idx].xyxy = state_to_xyxy(&self.tracks[trk_idx].state.mean, min_box);
-        self.tracks[trk_idx].conf = conf_val;
+        trk.xyxy = state_to_xyxy(&trk.state.mean, min_box);
+        trk.conf = conf_val;
         if count_hit {
-            self.tracks[trk_idx].hits += 1;
+            trk.hits += 1;
         }
-        self.tracks[trk_idx].time_since_update = 0;
-        self.tracks[trk_idx].last_obs_xyxy = det.xyxy;
-        self.tracks[trk_idx].last_obs_frame = frame_idx;
-        self.tracks[trk_idx].last_obs_state = self.tracks[trk_idx].state.clone();
+        trk.time_since_update = 0;
+        trk.last_obs_xyxy = det.xyxy;
+        trk.last_obs_frame = frame_idx;
+        trk.last_obs_state = trk.state.clone();
         let nx = 0.5 * (det.xyxy[0] + det.xyxy[2]);
         let ny = 0.5 * (det.xyxy[1] + det.xyxy[3]);
-        self.tracks[trk_idx].last_obs_xy = [nx, ny];
-        self.tracks[trk_idx].obs_history.push((frame_idx, nx, ny));
-        if self.tracks[trk_idx].obs_history.len() > 3 {
-            self.tracks[trk_idx].obs_history.remove(0);
+        trk.last_obs_xy = [nx, ny];
+        if trk.obs_len < 3 {
+            trk.obs_history[trk.obs_len as usize] = (frame_idx, nx, ny);
+            trk.obs_len += 1;
+        } else {
+            trk.obs_history[0] = trk.obs_history[1];
+            trk.obs_history[1] = trk.obs_history[2];
+            trk.obs_history[2] = (frame_idx, nx, ny);
         }
-        let (ref_f, ox, oy) = self.tracks[trk_idx].obs_history[0];
+        let (ref_f, ox, oy) = trk.obs_history[0];
         let dt = (frame_idx - ref_f).max(1) as f64;
-        self.tracks[trk_idx].obs_vel_xy = [(nx - ox) / dt, (ny - oy) / dt];
+        trk.obs_vel_xy = [(nx - ox) / dt, (ny - oy) / dt];
 
         if cfg.enable_class_voting {
             let decay = cfg.class_vote_decay;
-            let cur_cls = self.tracks[trk_idx].class_id;
-            let votes = &mut self.tracks[trk_idx].class_votes;
+            let cur_cls = trk.class_id;
             if decay < 1.0 {
-                for val in votes.values_mut() {
-                    *val *= decay;
-                }
+                trk.class_votes.decay_all(decay);
             }
-            let entry = votes.entry(det.class_id).or_insert(0.0);
-            *entry += conf_val;
-
-            if decay < 1.0 {
-                let mut best_cls = cur_cls;
-                let mut best_score = votes.get(&best_cls).copied().unwrap_or(0.0);
-                for (&cid, &score) in votes.iter() {
-                    if score > best_score + 1e-12 {
-                        best_score = score;
-                        best_cls = cid;
-                    }
-                }
-                self.tracks[trk_idx].class_id = best_cls;
+            trk.class_votes.add_vote(det.class_id, conf_val);
+            trk.class_id = if decay < 1.0 {
+                trk.class_votes.best_class_decayed(cur_cls)
             } else {
-                let mut best_cls = det.class_id;
-                let mut best_score = f64::NEG_INFINITY;
-                for (&cid, &score) in votes.iter() {
-                    // BTreeMap iterates cid ascending, so strict `score > best_score` breaks ties by lowest cid.
-                    if score > best_score {
-                        best_score = score;
-                        best_cls = cid;
-                    }
-                }
-                self.tracks[trk_idx].class_id = best_cls;
-            }
+                trk.class_votes.best_class_undecayed(det.class_id)
+            };
         } else {
-            self.tracks[trk_idx].class_id = det.class_id;
+            trk.class_id = det.class_id;
         }
 
         let fast_hit = cfg.fast_confirm_conf.is_some_and(|thres| det.conf >= thres);
-        let need_confirm_id = count_hit
-            && !self.tracks[trk_idx].confirmed
-            && (self.tracks[trk_idx].hits >= cfg.min_consecutive_frames || fast_hit);
+        let need_confirm_id =
+            count_hit && !trk.confirmed && (trk.hits >= cfg.min_consecutive_frames || fast_hit);
         if need_confirm_id {
-            self.tracks[trk_idx].confirmed = true;
-            if self.tracks[trk_idx].track_id.is_none() {
-                let tid = self.allocate_id();
-                self.tracks[trk_idx].track_id = Some(tid);
+            trk.confirmed = true;
+            if trk.track_id.is_none() {
+                let tid = *next_track_id;
+                *next_track_id += 1;
+                trk.track_id = Some(tid);
             }
             if closed_stats {
-                self.tracks[trk_idx].start_ts_ms = ts_ms;
-                self.tracks[trk_idx].last_ts_ms = ts_ms;
-                self.tracks[trk_idx].confirmed_frames = 1;
+                trk.start_ts_ms = ts_ms;
+                trk.last_ts_ms = ts_ms;
+                trk.confirmed_frames = 1;
             } else {
-                self.tracks[trk_idx].last_ts_ms = ts_ms;
-                self.tracks[trk_idx].confirmed_frames += 1;
+                trk.last_ts_ms = ts_ms;
+                trk.confirmed_frames += 1;
             }
         } else {
-            if self.tracks[trk_idx].confirmed {
-                self.tracks[trk_idx].confirmed_frames += 1;
+            if trk.confirmed {
+                trk.confirmed_frames += 1;
             }
-            self.tracks[trk_idx].last_ts_ms = if closed_stats {
-                self.tracks[trk_idx].last_ts_ms.max(ts_ms)
+            trk.last_ts_ms = if closed_stats {
+                trk.last_ts_ms.max(ts_ms)
             } else {
                 ts_ms
             };
@@ -789,15 +921,20 @@ impl RustUnifiedTracker {
             })
             .collect();
 
-        let mut drop_set = BTreeSet::new();
+        let n_tracks = self.tracks.len();
+        self.scratch.drop_flags.resize(n_tracks, false);
+        self.scratch.drop_flags.fill(false);
+        let can_aabb_skip = cfg.dup_track_iou_thres > 0.0 && cfg.dup_track_nested_iou > 0.0;
+        let mut any_dropped = false;
         for a_pos in 0..confirmed_indices.len() {
             let ia = confirmed_indices[a_pos];
-            if drop_set.contains(&ia) {
+            if self.scratch.drop_flags[ia] {
                 continue;
             }
+            let ba = boxes[a_pos];
             for b_pos in (a_pos + 1)..confirmed_indices.len() {
                 let ib = confirmed_indices[b_pos];
-                if drop_set.contains(&ib) {
+                if self.scratch.drop_flags[ib] {
                     continue;
                 }
                 let ta = &self.tracks[ia];
@@ -805,15 +942,22 @@ impl RustUnifiedTracker {
                 if !classes_compatible(ta.class_id, tb.class_id, cfg) {
                     continue;
                 }
-                let iou = box_iou_raw(boxes[a_pos], boxes[b_pos]);
-                let iomin = box_iomin_raw(boxes[a_pos], boxes[b_pos]);
+                let bb = boxes[b_pos];
+                if can_aabb_skip
+                    && (bb[0] >= ba[2] || ba[0] >= bb[2] || bb[1] >= ba[3] || ba[1] >= bb[3])
+                {
+                    continue;
+                }
+                let iou = box_iou_raw(ba, bb);
+                let iomin = box_iomin_raw(ba, bb);
                 let is_dup = iou >= cfg.dup_track_iou_thres
                     || (iou >= cfg.dup_track_nested_iou && iomin >= cfg.dup_track_nested_iomin);
                 if !is_dup {
                     continue;
                 }
                 if cfg.dedup_rank_hits_age_conf {
-                    drop_set.insert(ib);
+                    self.scratch.drop_flags[ib] = true;
+                    any_dropped = true;
                 } else {
                     let key_a = (
                         ta.hits,
@@ -826,18 +970,21 @@ impl RustUnifiedTracker {
                         -(tb.track_id.unwrap_or(0)),
                     );
                     if key_a >= key_b {
-                        drop_set.insert(ib);
+                        self.scratch.drop_flags[ib] = true;
+                        any_dropped = true;
                     } else {
-                        drop_set.insert(ia);
+                        self.scratch.drop_flags[ia] = true;
+                        any_dropped = true;
                         break;
                     }
                 }
             }
         }
-        if !drop_set.is_empty() {
+        if any_dropped {
+            let drop_flags = &self.scratch.drop_flags;
             let mut idx = 0_usize;
             self.tracks.retain(|_| {
-                let keep = !drop_set.contains(&idx);
+                let keep = !drop_flags[idx];
                 idx += 1;
                 keep
             });
@@ -847,14 +994,14 @@ impl RustUnifiedTracker {
     fn prune_expired(&mut self) {
         let cfg = &self.config;
         let max_lost = cfg.effective_lost_buffer();
-        let mut kept = Vec::with_capacity(self.tracks.len());
-        for trk in self.tracks.drain(..) {
+        let closed = &mut self.closed;
+        self.tracks.retain(|trk| {
             if !trk.confirmed && trk.time_since_update > cfg.tentative_max_miss {
-                continue;
+                return false;
             }
             if trk.confirmed && trk.time_since_update > max_lost {
                 if let Some(tid) = trk.track_id {
-                    self.closed.push(ClosedTrackRecord {
+                    closed.push(ClosedTrackRecord {
                         track_id: tid,
                         class_id: trk.class_id,
                         start_ts_ms: trk.start_ts_ms,
@@ -866,11 +1013,10 @@ impl RustUnifiedTracker {
                         },
                     });
                 }
-                continue;
+                return false;
             }
-            kept.push(trk);
-        }
-        self.tracks = kept;
+            true
+        });
     }
 
     fn build_outputs(
@@ -888,7 +1034,8 @@ impl RustUnifiedTracker {
                     && (include_coasting || t.time_since_update == 0)
             })
             .collect();
-        if active.is_empty() {
+        let m = active.len();
+        if m == 0 {
             return Vec::new();
         }
         let min_sz = if cfg.clip_predicted_boxes {
@@ -908,26 +1055,48 @@ impl RustUnifiedTracker {
             .collect();
 
         let check_occlusion = cfg.compute_occlusion && cfg.occlusion_iou_threshold <= 1.0;
-        let mut outputs = Vec::with_capacity(active.len());
-        for (i, trk) in active.iter().enumerate() {
-            let b = clipped[i];
-            let mut occluded = false;
-            if check_occlusion {
-                for (j, &other) in clipped.iter().enumerate() {
-                    if j != i {
-                        let iou_val = box_iou_raw(b, other);
-                        let hit = if cfg.occlusion_strict_gt {
-                            iou_val > cfg.occlusion_iou_threshold
+        let mut occluded_flags = vec![false; m];
+        if check_occlusion && m >= 2 {
+            if !cfg.occlusion_strict_gt && cfg.occlusion_iou_threshold <= 0.0 {
+                occluded_flags.fill(true);
+            } else {
+                // Sort active indices by x1 for sweep-and-prune O(N log N) occlusion detection.
+                let mut order: Vec<usize> = (0..m).collect();
+                order.sort_by(|&a, &b| clipped[a][0].total_cmp(&clipped[b][0]));
+                let thr = cfg.occlusion_iou_threshold;
+                let strict_gt = cfg.occlusion_strict_gt;
+                for pos_a in 0..m {
+                    let i = order[pos_a];
+                    let ba = clipped[i];
+                    for &j in &order[(pos_a + 1)..] {
+                        let bb = clipped[j];
+                        if bb[0] >= ba[2] {
+                            break;
+                        }
+                        if occluded_flags[i] && occluded_flags[j] {
+                            continue;
+                        }
+                        if bb[1] >= ba[3] || ba[1] >= bb[3] {
+                            continue;
+                        }
+                        let iou_val = box_iou_raw(ba, bb);
+                        let hit = if strict_gt {
+                            iou_val > thr
                         } else {
-                            iou_val >= cfg.occlusion_iou_threshold
+                            iou_val >= thr
                         };
                         if hit {
-                            occluded = true;
-                            break;
+                            occluded_flags[i] = true;
+                            occluded_flags[j] = true;
                         }
                     }
                 }
             }
+        }
+
+        let mut outputs = Vec::with_capacity(m);
+        for (i, trk) in active.iter().enumerate() {
+            let b = clipped[i];
             outputs.push(TrackOutputRecord {
                 track_id: trk.track_id.unwrap_or(0),
                 xyxy: b,
@@ -937,7 +1106,7 @@ impl RustUnifiedTracker {
                 time_since_update: trk.time_since_update,
                 hits: trk.hits,
                 foot_xy: [0.5 * (b[0] + b[2]), b[3]],
-                is_occluded: occluded,
+                is_occluded: occluded_flags[i],
             });
         }
         if !(cfg.per_class_order && !cfg.cross_class_matching) {
@@ -965,8 +1134,7 @@ impl RustUnifiedTracker {
         } else {
             det.conf
         };
-        let mut votes = BTreeMap::new();
-        votes.insert(det.class_id, conf_val);
+        let votes = SmallClassVotes::new_single(det.class_id, conf_val);
         let obs_xy = [
             0.5 * (det.xyxy[0] + det.xyxy[2]),
             0.5 * (det.xyxy[1] + det.xyxy[3]),
@@ -989,7 +1157,8 @@ impl RustUnifiedTracker {
             last_obs_frame: frame_idx,
             last_obs_state,
             last_obs_xy: obs_xy,
-            obs_history: vec![(frame_idx, obs_xy[0], obs_xy[1])],
+            obs_history: [(frame_idx, obs_xy[0], obs_xy[1]), (0, 0.0, 0.0), (0, 0.0, 0.0)],
+            obs_len: 1,
             obs_vel_xy: [0.0, 0.0],
             class_votes: votes,
             confirmed_frames: if confirmed { 1 } else { 0 },
@@ -1039,8 +1208,10 @@ impl RustUnifiedTracker {
         }
         let cids: Vec<i64> = cid_set.into_iter().collect();
 
-        let mut matched_trks = BTreeSet::new();
-        let mut used_dets = BTreeSet::new();
+        self.scratch.matched_trks.resize(self.tracks.len(), false);
+        self.scratch.matched_trks.fill(false);
+        self.scratch.used_dets.resize(dets.len(), false);
+        self.scratch.used_dets.fill(false);
         let mut unmatched_confirmed_all: Vec<usize> = Vec::new();
         let mut unmatched_high_dets_all: Vec<usize> = Vec::new();
 
@@ -1079,7 +1250,10 @@ impl RustUnifiedTracker {
                 .collect();
 
             // Stage 1 (flat beta_1)
-            for (ti, dj) in self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &confirmed_active,
                 &cls_high,
                 dets,
@@ -1088,25 +1262,38 @@ impl RustUnifiedTracker {
                 frame_wh,
                 false,
                 false,
-            ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            );
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
             }
 
             // Stage 2 (perspective b_base + direction gate)
             let rem_high: Vec<usize> = cls_high
                 .iter()
                 .copied()
-                .filter(|j| !used_dets.contains(j))
+                .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
             let mut s2_tracks: Vec<usize> = confirmed_active
                 .iter()
                 .copied()
-                .filter(|i| !matched_trks.contains(i))
+                .filter(|&i| !self.scratch.matched_trks[i])
                 .collect();
             s2_tracks.extend(confirmed_lost.iter().copied());
-            for (ti, dj) in self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &s2_tracks,
                 &rem_high,
                 dets,
@@ -1115,17 +1302,27 @@ impl RustUnifiedTracker {
                 frame_wh,
                 true,
                 true,
-            ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            );
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
             }
 
             // Stage 3a & 3a-ext against low_dets
             let rem_s2_trks: Vec<usize> = s2_tracks
                 .iter()
                 .copied()
-                .filter(|i| !matched_trks.contains(i))
+                .filter(|&i| !self.scratch.matched_trks[i])
                 .collect();
             let s3_recent: Vec<usize> = rem_s2_trks
                 .iter()
@@ -1147,7 +1344,10 @@ impl RustUnifiedTracker {
                 .collect();
 
             if cfg.enable_stage4_low && !s3_recent.is_empty() && !cls_low.is_empty() {
-                for (ti, dj) in self.match_stage(
+                Self::match_stage_with_scratch(
+                    &self.tracks,
+                    &self.config,
+                    &mut self.scratch,
                     &s3_recent,
                     &cls_low,
                     dets,
@@ -1156,24 +1356,37 @@ impl RustUnifiedTracker {
                     frame_wh,
                     true,
                     true,
-                ) {
-                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                    matched_trks.insert(ti);
-                    used_dets.insert(dj);
+                );
+                for &(ti, dj) in &self.scratch.stage_pairs {
+                    Self::apply_match_on(
+                        &self.config,
+                        &mut self.tracks,
+                        &mut self.next_track_id,
+                        ti,
+                        &dets[dj],
+                        frame_idx,
+                        ts_ms,
+                        true,
+                    );
+                    self.scratch.matched_trks[ti] = true;
+                    self.scratch.used_dets[dj] = true;
                 }
             }
 
             let rem_low: Vec<usize> = cls_low
                 .iter()
                 .copied()
-                .filter(|j| !used_dets.contains(j))
+                .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
             if cfg.enable_stage3_ext
                 && cfg.enable_stage4_low
                 && !s3_ext.is_empty()
                 && !rem_low.is_empty()
             {
-                for (ti, dj) in self.match_stage(
+                Self::match_stage_with_scratch(
+                    &self.tracks,
+                    &self.config,
+                    &mut self.scratch,
                     &s3_ext,
                     &rem_low,
                     dets,
@@ -1182,26 +1395,42 @@ impl RustUnifiedTracker {
                     frame_wh,
                     true,
                     true,
-                ) {
-                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                    matched_trks.insert(ti);
-                    used_dets.insert(dj);
+                );
+                for &(ti, dj) in &self.scratch.stage_pairs {
+                    Self::apply_match_on(
+                        &self.config,
+                        &mut self.tracks,
+                        &mut self.next_track_id,
+                        ti,
+                        &dets[dj],
+                        frame_idx,
+                        ts_ms,
+                        true,
+                    );
+                    self.scratch.matched_trks[ti] = true;
+                    self.scratch.used_dets[dj] = true;
                 }
             }
 
+            unmatched_confirmed_all.extend(
+                s3_recent
+                    .into_iter()
+                    .filter(|&i| !self.scratch.matched_trks[i]),
+            );
             unmatched_confirmed_all
-                .extend(s3_recent.into_iter().filter(|i| !matched_trks.contains(i)));
-            unmatched_confirmed_all
-                .extend(s3_ext.into_iter().filter(|i| !matched_trks.contains(i)));
+                .extend(s3_ext.into_iter().filter(|&i| !self.scratch.matched_trks[i]));
             unmatched_confirmed_all.extend(still_lost);
 
             // Stage 4 (tentative vs remaining high)
             let rem_high: Vec<usize> = cls_high
                 .iter()
                 .copied()
-                .filter(|j| !used_dets.contains(j))
+                .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
-            for (ti, dj) in self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &tentative_trks,
                 &rem_high,
                 dets,
@@ -1210,26 +1439,39 @@ impl RustUnifiedTracker {
                 frame_wh,
                 false,
                 false,
-            ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            );
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
             }
 
             // Stage 4b (tentative vs remaining low, count_hit=false)
             let rem_tent: Vec<usize> = tentative_trks
                 .iter()
                 .copied()
-                .filter(|i| !matched_trks.contains(i))
+                .filter(|&i| !self.scratch.matched_trks[i])
                 .collect();
             let rem_low: Vec<usize> = cls_low
                 .iter()
                 .copied()
-                .filter(|j| !used_dets.contains(j))
+                .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
             if let Some(s4b_biou) = cfg.stage4_tentative_low_biou {
                 if !rem_tent.is_empty() && !rem_low.is_empty() {
-                    for (ti, dj) in self.match_stage(
+                    Self::match_stage_with_scratch(
+                        &self.tracks,
+                        &self.config,
+                        &mut self.scratch,
                         &rem_tent,
                         &rem_low,
                         dets,
@@ -1238,15 +1480,29 @@ impl RustUnifiedTracker {
                         frame_wh,
                         false,
                         false,
-                    ) {
-                        self.apply_match(ti, &dets[dj], frame_idx, ts_ms, false);
-                        matched_trks.insert(ti);
-                        used_dets.insert(dj);
+                    );
+                    for &(ti, dj) in &self.scratch.stage_pairs {
+                        Self::apply_match_on(
+                            &self.config,
+                            &mut self.tracks,
+                            &mut self.next_track_id,
+                            ti,
+                            &dets[dj],
+                            frame_idx,
+                            ts_ms,
+                            false,
+                        );
+                        self.scratch.matched_trks[ti] = true;
+                        self.scratch.used_dets[dj] = true;
                     }
                 }
             }
 
-            unmatched_high_dets_all.extend(cls_high.into_iter().filter(|j| !used_dets.contains(j)));
+            unmatched_high_dets_all.extend(
+                cls_high
+                    .into_iter()
+                    .filter(|&j| !self.scratch.used_dets[j]),
+            );
         }
 
         // Stage 3b: deferred cross-class compatible recovery
@@ -1254,7 +1510,10 @@ impl RustUnifiedTracker {
             && !unmatched_confirmed_all.is_empty()
             && !unmatched_high_dets_all.is_empty()
         {
-            for (ti, dj) in self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &unmatched_confirmed_all,
                 &unmatched_high_dets_all,
                 dets,
@@ -1263,10 +1522,20 @@ impl RustUnifiedTracker {
                 frame_wh,
                 true,
                 true,
-            ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            );
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
             }
         }
 
@@ -1288,7 +1557,7 @@ impl RustUnifiedTracker {
             .collect();
 
         for dj in unmatched_high_dets_all {
-            if used_dets.contains(&dj) {
+            if self.scratch.used_dets[dj] {
                 continue;
             }
             let det = &dets[dj];
@@ -1326,6 +1595,11 @@ impl RustUnifiedTracker {
         let mut ordered_indices: Vec<usize> = Vec::new();
         let mut spawned_by_cid: Vec<(usize, Tracklet)> = Vec::new();
 
+        self.scratch.matched_trks.resize(self.tracks.len(), false);
+        self.scratch.matched_trks.fill(false);
+        self.scratch.used_dets.resize(dets.len(), false);
+        self.scratch.used_dets.fill(false);
+
         for cid in cids {
             let cls_trks: Vec<usize> = self
                 .tracks
@@ -1360,11 +1634,12 @@ impl RustUnifiedTracker {
                 .filter(|&i| !self.tracks[i].confirmed)
                 .collect();
 
-            let mut matched_trks = BTreeSet::new();
-            let mut used_dets = BTreeSet::new();
             let mut matched_order: Vec<usize> = Vec::new();
 
-            for (ti, dj) in self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &confirmed_active,
                 &cls_high,
                 dets,
@@ -1373,25 +1648,38 @@ impl RustUnifiedTracker {
                 None,
                 true,
                 true,
-            ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            );
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
                 matched_order.push(ti);
             }
 
             let rem_high: Vec<usize> = cls_high
                 .iter()
                 .copied()
-                .filter(|j| !used_dets.contains(j))
+                .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
             let mut stage2_trks: Vec<usize> = confirmed_active
                 .iter()
                 .copied()
-                .filter(|i| !matched_trks.contains(i))
+                .filter(|&i| !self.scratch.matched_trks[i])
                 .collect();
             stage2_trks.extend(confirmed_lost.iter().copied());
-            for (ti, dj) in self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &stage2_trks,
                 &rem_high,
                 dets,
@@ -1400,10 +1688,20 @@ impl RustUnifiedTracker {
                 None,
                 true,
                 true,
-            ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            );
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
                 matched_order.push(ti);
             }
 
@@ -1411,17 +1709,20 @@ impl RustUnifiedTracker {
                 let rem_high: Vec<usize> = cls_high
                     .iter()
                     .copied()
-                    .filter(|j| !used_dets.contains(j))
+                    .filter(|&j| !self.scratch.used_dets[j])
                     .collect();
                 let stage3_trks: Vec<usize> = confirmed_lost
                     .iter()
                     .copied()
                     .filter(|&i| {
-                        !matched_trks.contains(&i)
+                        !self.scratch.matched_trks[i]
                             && self.tracks[i].time_since_update <= self.config.stage3_max_tsu
                     })
                     .collect();
-                for (ti, dj) in self.match_stage(
+                Self::match_stage_with_scratch(
+                    &self.tracks,
+                    &self.config,
+                    &mut self.scratch,
                     &stage3_trks,
                     &rem_high,
                     dets,
@@ -1430,10 +1731,20 @@ impl RustUnifiedTracker {
                     None,
                     true,
                     true,
-                ) {
-                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                    matched_trks.insert(ti);
-                    used_dets.insert(dj);
+                );
+                for &(ti, dj) in &self.scratch.stage_pairs {
+                    Self::apply_match_on(
+                        &self.config,
+                        &mut self.tracks,
+                        &mut self.next_track_id,
+                        ti,
+                        &dets[dj],
+                        frame_idx,
+                        ts_ms,
+                        true,
+                    );
+                    self.scratch.matched_trks[ti] = true;
+                    self.scratch.used_dets[dj] = true;
                     matched_order.push(ti);
                 }
             }
@@ -1442,17 +1753,20 @@ impl RustUnifiedTracker {
                 let mut stage4_trks: Vec<usize> = confirmed_active
                     .iter()
                     .copied()
-                    .filter(|i| !matched_trks.contains(i))
+                    .filter(|&i| !self.scratch.matched_trks[i])
                     .collect();
                 if self.config.stage4_low_include_lost {
                     stage4_trks.extend(
                         confirmed_lost
                             .iter()
                             .copied()
-                            .filter(|i| !matched_trks.contains(i)),
+                            .filter(|&i| !self.scratch.matched_trks[i]),
                     );
                 }
-                for (ti, dj) in self.match_stage(
+                Self::match_stage_with_scratch(
+                    &self.tracks,
+                    &self.config,
+                    &mut self.scratch,
                     &stage4_trks,
                     &cls_low,
                     dets,
@@ -1461,10 +1775,20 @@ impl RustUnifiedTracker {
                     None,
                     true,
                     true,
-                ) {
-                    self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                    matched_trks.insert(ti);
-                    used_dets.insert(dj);
+                );
+                for &(ti, dj) in &self.scratch.stage_pairs {
+                    Self::apply_match_on(
+                        &self.config,
+                        &mut self.tracks,
+                        &mut self.next_track_id,
+                        ti,
+                        &dets[dj],
+                        frame_idx,
+                        ts_ms,
+                        true,
+                    );
+                    self.scratch.matched_trks[ti] = true;
+                    self.scratch.used_dets[dj] = true;
                     matched_order.push(ti);
                 }
             }
@@ -1472,9 +1796,12 @@ impl RustUnifiedTracker {
             let rem_high: Vec<usize> = cls_high
                 .iter()
                 .copied()
-                .filter(|j| !used_dets.contains(j))
+                .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
-            for (ti, dj) in self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &tentative_trks,
                 &rem_high,
                 dets,
@@ -1483,10 +1810,20 @@ impl RustUnifiedTracker {
                 None,
                 true,
                 true,
-            ) {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            );
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
                 matched_order.push(ti);
             }
 
@@ -1497,7 +1834,7 @@ impl RustUnifiedTracker {
                 .chain(confirmed_lost.iter())
                 .chain(tentative_trks.iter())
             {
-                if !matched_trks.contains(&ti) {
+                if !self.scratch.matched_trks[ti] {
                     ordered_indices.push(ti);
                 }
             }
@@ -1509,7 +1846,7 @@ impl RustUnifiedTracker {
                 .collect();
 
             for dj in cls_high {
-                if used_dets.contains(&dj) {
+                if self.scratch.used_dets[dj] {
                     continue;
                 }
                 let det = &dets[dj];
@@ -1623,8 +1960,10 @@ impl RustUnifiedTracker {
             return Ok(self.build_outputs(frame_wh, false));
         }
 
-        let mut used_dets = BTreeSet::new();
-        let mut matched_trks = BTreeSet::new();
+        self.scratch.used_dets.resize(dets.len(), false);
+        self.scratch.used_dets.fill(false);
+        self.scratch.matched_trks.resize(self.tracks.len(), false);
+        self.scratch.matched_trks.fill(false);
 
         let mut confirmed_active: Vec<usize> = self
             .tracks
@@ -1655,7 +1994,10 @@ impl RustUnifiedTracker {
         confirmed_lost.sort_by_key(|&i| self.tracks[i].track_id.unwrap_or(0));
 
         // Stage 1
-        let s1_pairs = self.match_stage(
+        Self::match_stage_with_scratch(
+            &self.tracks,
+            &self.config,
+            &mut self.scratch,
             &confirmed_active,
             &high_indices,
             &dets,
@@ -1665,25 +2007,37 @@ impl RustUnifiedTracker {
             true,
             true,
         );
-        for (ti, dj) in s1_pairs {
-            self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-            matched_trks.insert(ti);
-            used_dets.insert(dj);
+        for &(ti, dj) in &self.scratch.stage_pairs {
+            Self::apply_match_on(
+                &self.config,
+                &mut self.tracks,
+                &mut self.next_track_id,
+                ti,
+                &dets[dj],
+                frame_idx,
+                ts_ms,
+                true,
+            );
+            self.scratch.matched_trks[ti] = true;
+            self.scratch.used_dets[dj] = true;
         }
 
         // Stage 2
         let rem_high: Vec<usize> = high_indices
             .iter()
             .copied()
-            .filter(|j| !used_dets.contains(j))
+            .filter(|&j| !self.scratch.used_dets[j])
             .collect();
         let mut stage2_trks: Vec<usize> = confirmed_active
             .iter()
             .copied()
-            .filter(|i| !matched_trks.contains(i))
+            .filter(|&i| !self.scratch.matched_trks[i])
             .collect();
         stage2_trks.extend(confirmed_lost.iter().copied());
-        let s2_pairs = self.match_stage(
+        Self::match_stage_with_scratch(
+            &self.tracks,
+            &self.config,
+            &mut self.scratch,
             &stage2_trks,
             &rem_high,
             &dets,
@@ -1693,10 +2047,19 @@ impl RustUnifiedTracker {
             true,
             true,
         );
-        for (ti, dj) in s2_pairs {
-            self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-            matched_trks.insert(ti);
-            used_dets.insert(dj);
+        for &(ti, dj) in &self.scratch.stage_pairs {
+            Self::apply_match_on(
+                &self.config,
+                &mut self.tracks,
+                &mut self.next_track_id,
+                ti,
+                &dets[dj],
+                frame_idx,
+                ts_ms,
+                true,
+            );
+            self.scratch.matched_trks[ti] = true;
+            self.scratch.used_dets[dj] = true;
         }
 
         // Stage 3
@@ -1704,17 +2067,20 @@ impl RustUnifiedTracker {
             let rem_high: Vec<usize> = high_indices
                 .iter()
                 .copied()
-                .filter(|j| !used_dets.contains(j))
+                .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
             let stage3_trks: Vec<usize> = confirmed_lost
                 .iter()
                 .copied()
                 .filter(|&i| {
-                    !matched_trks.contains(&i)
+                    !self.scratch.matched_trks[i]
                         && self.tracks[i].time_since_update <= self.config.stage3_max_tsu
                 })
                 .collect();
-            let s3_pairs = self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &stage3_trks,
                 &rem_high,
                 &dets,
@@ -1724,10 +2090,19 @@ impl RustUnifiedTracker {
                 true,
                 true,
             );
-            for (ti, dj) in s3_pairs {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
             }
         }
 
@@ -1737,17 +2112,20 @@ impl RustUnifiedTracker {
             let mut stage4_trks: Vec<usize> = confirmed_active
                 .iter()
                 .copied()
-                .filter(|i| !matched_trks.contains(i))
+                .filter(|&i| !self.scratch.matched_trks[i])
                 .collect();
             if self.config.stage4_low_include_lost {
                 stage4_trks.extend(
                     confirmed_lost
                         .iter()
                         .copied()
-                        .filter(|i| !matched_trks.contains(i)),
+                        .filter(|&i| !self.scratch.matched_trks[i]),
                 );
             }
-            let s4_pairs = self.match_stage(
+            Self::match_stage_with_scratch(
+                &self.tracks,
+                &self.config,
+                &mut self.scratch,
                 &stage4_trks,
                 &low_indices,
                 &dets,
@@ -1757,10 +2135,19 @@ impl RustUnifiedTracker {
                 true,
                 true,
             );
-            for (ti, dj) in s4_pairs {
-                self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-                matched_trks.insert(ti);
-                used_dets.insert(dj);
+            for &(ti, dj) in &self.scratch.stage_pairs {
+                Self::apply_match_on(
+                    &self.config,
+                    &mut self.tracks,
+                    &mut self.next_track_id,
+                    ti,
+                    &dets[dj],
+                    frame_idx,
+                    ts_ms,
+                    true,
+                );
+                self.scratch.matched_trks[ti] = true;
+                self.scratch.used_dets[dj] = true;
             }
         }
 
@@ -1768,7 +2155,7 @@ impl RustUnifiedTracker {
         let rem_high: Vec<usize> = high_indices
             .iter()
             .copied()
-            .filter(|j| !used_dets.contains(j))
+            .filter(|&j| !self.scratch.used_dets[j])
             .collect();
         let mut tentative_trks: Vec<usize> = self
             .tracks
@@ -1778,7 +2165,10 @@ impl RustUnifiedTracker {
             .collect();
         tentative_trks.sort_by_key(|&i| self.tracks[i].internal_id);
         let tent_beta = self.config.tentative_beta.unwrap_or(0.0);
-        let tent_pairs = self.match_stage(
+        Self::match_stage_with_scratch(
+            &self.tracks,
+            &self.config,
+            &mut self.scratch,
             &tentative_trks,
             &rem_high,
             &dets,
@@ -1788,10 +2178,19 @@ impl RustUnifiedTracker {
             true,
             true,
         );
-        for (ti, dj) in tent_pairs {
-            self.apply_match(ti, &dets[dj], frame_idx, ts_ms, true);
-            matched_trks.insert(ti);
-            used_dets.insert(dj);
+        for &(ti, dj) in &self.scratch.stage_pairs {
+            Self::apply_match_on(
+                &self.config,
+                &mut self.tracks,
+                &mut self.next_track_id,
+                ti,
+                &dets[dj],
+                frame_idx,
+                ts_ms,
+                true,
+            );
+            self.scratch.matched_trks[ti] = true;
+            self.scratch.used_dets[dj] = true;
         }
 
         // Spawn
@@ -1803,7 +2202,7 @@ impl RustUnifiedTracker {
             .collect();
 
         for dj in high_indices {
-            if used_dets.contains(&dj) {
+            if self.scratch.used_dets[dj] {
                 continue;
             }
             let det = &dets[dj];
@@ -1907,12 +2306,14 @@ mod tests {
 
     #[test]
     fn test_compute_occlusion_false_and_oru_require_lost() {
-        let mut cfg = TrackerConfig::default();
-        cfg.compute_occlusion = false;
-        cfg.enable_oru = true;
-        cfg.oru_obs_anchor_interp = true;
-        cfg.oru_require_lost = true;
-        cfg.instant_confirm_conf = Some(0.5);
+        let cfg = TrackerConfig {
+            compute_occlusion: false,
+            enable_oru: true,
+            oru_obs_anchor_interp: true,
+            oru_require_lost: true,
+            instant_confirm_conf: Some(0.5),
+            ..TrackerConfig::default()
+        };
         let mut trk = RustUnifiedTracker::new(cfg);
         let dets = vec![
             DetectionInput {

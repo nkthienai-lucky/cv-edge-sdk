@@ -10,12 +10,14 @@ pub mod tracker;
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PySequence};
 
 use gallery::RustVectorGallery;
 use kalman::KalmanConfig;
+use lsap::LsapScratch;
 use multicam::PyRustMultiCamEngine;
 use tracker::{DetectionInput, RustUnifiedTracker, TrackerConfig};
 
@@ -31,6 +33,17 @@ pub(crate) type TrackOutputTuple = (
     bool,
 );
 pub(crate) type ClosedTrackTuple = (i64, i64, i64, i64, usize);
+type TrackerArraysTuple = (
+    Py<PyArray1<i64>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<usize>>,
+    Py<PyArray1<usize>>,
+    Py<PyArray1<usize>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray1<bool>>,
+);
 type GalleryHitTuple = (
     String,
     String,
@@ -556,6 +569,102 @@ impl PyRustUnifiedTracker {
             .collect())
     }
 
+    #[pyo3(signature = (boxes, scores, class_ids, frame_idx, ts_ms, frame_wh=None, affine_warp=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn update_arrays(
+        &self,
+        py: Python<'_>,
+        boxes: PyReadonlyArray2<'_, f32>,
+        scores: PyReadonlyArray1<'_, f32>,
+        class_ids: PyReadonlyArray1<'_, i64>,
+        frame_idx: i64,
+        ts_ms: i64,
+        frame_wh: Option<(i64, i64)>,
+        affine_warp: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<TrackerArraysTuple> {
+        let shape = boxes.shape();
+        if shape.len() != 2 || shape[1] != 4 {
+            return Err(PyValueError::new_err("CV_TRACK_001: boxes must have shape (N, 4)"));
+        }
+        let n = shape[0];
+        if scores.len() != n || class_ids.len() != n {
+            return Err(PyValueError::new_err("CV_TRACK_001: scores/class_ids length mismatch"));
+        }
+        if !boxes.is_c_contiguous() || !scores.is_c_contiguous() || !class_ids.is_c_contiguous() {
+            return Err(PyValueError::new_err("CV_TRACK_001: inputs must be C-contiguous"));
+        }
+        let b_slice = boxes
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(format!("CV_TRACK_001: boxes must be C-contiguous: {e}")))?;
+        let s_slice = scores
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(format!("CV_TRACK_001: scores must be C-contiguous: {e}")))?;
+        let c_slice = class_ids
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(format!("CV_TRACK_001: class_ids must be C-contiguous: {e}")))?;
+
+        let mut parsed = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * 4;
+            let xyxy = [
+                b_slice[base] as f64,
+                b_slice[base + 1] as f64,
+                b_slice[base + 2] as f64,
+                b_slice[base + 3] as f64,
+            ];
+            let conf = s_slice[i] as f64;
+            if !xyxy.iter().all(|v| v.is_finite()) || !conf.is_finite() || conf < 0.0 {
+                return Err(PyValueError::new_err(format!("CV_TRACK_001: Detection[{i}] invalid")));
+            }
+            parsed.push(DetectionInput {
+                xyxy,
+                conf,
+                class_id: c_slice[i],
+            });
+        }
+        let warp = parse_warp(affine_warp)?;
+        let out = py
+            .detach(|| {
+                let mut tracker = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.update(parsed, frame_idx, ts_ms, frame_wh, warp)
+            })
+            .map_err(PyValueError::new_err)?;
+
+        let m = out.len();
+        let mut tids = Vec::with_capacity(m);
+        let mut xyxy_flat = Vec::with_capacity(m * 4);
+        let mut confs = Vec::with_capacity(m);
+        let mut cids = Vec::with_capacity(m);
+        let mut ages = Vec::with_capacity(m);
+        let mut tsus = Vec::with_capacity(m);
+        let mut hits = Vec::with_capacity(m);
+        let mut feet_flat = Vec::with_capacity(m * 2);
+        let mut occs = Vec::with_capacity(m);
+        for r in out {
+            tids.push(r.track_id);
+            xyxy_flat.extend_from_slice(&r.xyxy);
+            confs.push(r.conf);
+            cids.push(r.class_id);
+            ages.push(r.age_frames);
+            tsus.push(r.time_since_update);
+            hits.push(r.hits);
+            feet_flat.extend_from_slice(&r.foot_xy);
+            occs.push(r.is_occluded);
+        }
+
+        Ok((
+            PyArray1::from_vec(py, tids).unbind(),
+            PyArray1::from_vec(py, xyxy_flat).reshape([m, 4])?.unbind(),
+            PyArray1::from_vec(py, confs).unbind(),
+            PyArray1::from_vec(py, cids).unbind(),
+            PyArray1::from_vec(py, ages).unbind(),
+            PyArray1::from_vec(py, tsus).unbind(),
+            PyArray1::from_vec(py, hits).unbind(),
+            PyArray1::from_vec(py, feet_flat).reshape([m, 2])?.unbind(),
+            PyArray1::from_vec(py, occs).unbind(),
+        ))
+    }
+
     fn pop_closed_tracks(&self) -> Vec<ClosedTrackTuple> {
         self.inner
             .lock()
@@ -775,10 +884,53 @@ impl PyRustVectorGallery {
     }
 }
 
+type LsapArraysTuple = (Py<PyArray1<usize>>, Py<PyArray1<usize>>);
+
+#[pyfunction]
+fn solve_lsap(
+    py: Python<'_>,
+    cost: PyReadonlyArray2<'_, f64>,
+) -> PyResult<LsapArraysTuple> {
+    let shape = cost.shape();
+    if shape.len() != 2 {
+        return Err(PyValueError::new_err("cost matrix must be 2D"));
+    }
+    let nr = shape[0];
+    let nc = shape[1];
+    if !cost.is_c_contiguous() {
+        return Err(PyValueError::new_err("cost must be C-contiguous"));
+    }
+    let flat = cost
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("cost must be C-contiguous: {e}")))?;
+    if flat.iter().any(|v| v.is_nan()) {
+        return Err(PyValueError::new_err("cost matrix must not contain NaN"));
+    }
+    let expected_matches = nr.min(nc);
+    let pairs = py.detach(|| {
+        let mut scratch = LsapScratch::default();
+        scratch.solve_flat(flat, nr, nc, None).to_vec()
+    });
+    if pairs.len() < expected_matches {
+        return Err(PyValueError::new_err("cost matrix is infeasible"));
+    }
+    let mut rows = Vec::with_capacity(pairs.len());
+    let mut cols = Vec::with_capacity(pairs.len());
+    for (r, c) in pairs {
+        rows.push(r);
+        cols.push(c);
+    }
+    Ok((
+        PyArray1::from_vec(py, rows).unbind(),
+        PyArray1::from_vec(py, cols).unbind(),
+    ))
+}
+
 #[pymodule]
 fn cv_edge_sdk_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustUnifiedTracker>()?;
     m.add_class::<PyRustVectorGallery>()?;
     m.add_class::<PyRustMultiCamEngine>()?;
+    m.add_function(wrap_pyfunction!(solve_lsap, m)?)?;
     Ok(())
 }
