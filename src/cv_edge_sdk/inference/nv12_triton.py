@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
-from collections.abc import Sequence
 from typing import Any
 
 _HAS_TRITON = importlib.util.find_spec("triton") is not None
-_TRITON_KERNEL: Any = None
+_TRITON_KERNELS: tuple[Any, ...] | None = None
 _TRITON_INIT_ATTEMPTED = False
 
 
@@ -23,10 +22,10 @@ def is_triton_nv12_available() -> bool:
         return False
 
 
-def _get_nv12_triton_kernel() -> Any | None:
-    global _TRITON_KERNEL, _TRITON_INIT_ATTEMPTED
+def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
+    global _TRITON_KERNELS, _TRITON_INIT_ATTEMPTED
     if _TRITON_INIT_ATTEMPTED:
-        return _TRITON_KERNEL
+        return _TRITON_KERNELS
     _TRITON_INIT_ATTEMPTED = True
     if not _HAS_TRITON:
         return None
@@ -69,10 +68,324 @@ def _get_nv12_triton_kernel() -> Any | None:
             tl.store(out_ptr + hw + offs, g, mask=mask)
             tl.store(out_ptr + 2 * hw + offs, b, mask=mask)
 
-        _TRITON_KERNEL = (_nv12_to_rgb_chw_kernel, triton)
+        @triton.jit  # type: ignore[untyped-decorator]
+        def _nv12_batch_to_rgb_chw_kernel(  # type: ignore[no-untyped-def]
+            nv12_ptr,
+            out_ptr,
+            width,
+            hw,
+            src_batch_stride,
+            scale,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            b_idx = tl.program_id(1)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < hw
+            row = offs // width
+            col = offs - row * width
+            uv_offs = hw + (row >> 1) * width + (col & ~1)
+
+            base_in = nv12_ptr + b_idx * src_batch_stride
+            y_u8 = tl.load(base_in + offs, mask=mask, other=0).to(tl.float32)
+            u_u8 = tl.load(base_in + uv_offs, mask=mask, other=128).to(tl.float32)
+            v_u8 = tl.load(base_in + uv_offs + 1, mask=mask, other=128).to(tl.float32)
+
+            yf = y_u8 - 16.0
+            uf = u_u8 - 128.0
+            vf = v_u8 - 128.0
+
+            r = tl.minimum(tl.maximum(1.164383 * yf + 1.596027 * vf, 0.0), 255.0) * scale
+            g = (
+                tl.minimum(tl.maximum(1.164383 * yf - 0.391762 * uf - 0.812968 * vf, 0.0), 255.0)
+                * scale
+            )
+            b = tl.minimum(tl.maximum(1.164383 * yf + 2.017232 * uf, 0.0), 255.0) * scale
+
+            base_out = out_ptr + b_idx * (3 * hw)
+            tl.store(base_out + offs, r, mask=mask)
+            tl.store(base_out + hw + offs, g, mask=mask)
+            tl.store(base_out + 2 * hw + offs, b, mask=mask)
+
+        @triton.jit
+        def _nv12_sample_and_store_rgb_device(  # type: ignore[no-untyped-def]
+            src_base,
+            src_h,
+            src_w,
+            src_stride,
+            dst_hw,
+            offs,
+            dx,
+            dy,
+            in_roi,
+            mask,
+            inv_sx,
+            inv_sy,
+            pad_x,
+            pad_y,
+            pad_scaled,
+            scale,
+            out_ptr,
+            b_idx,
+        ):
+            sx = (dx.to(tl.float32) - pad_x + 0.5) * inv_sx - 0.5
+            sy = (dy.to(tl.float32) - pad_y + 0.5) * inv_sy - 0.5
+            sx = tl.minimum(tl.maximum(sx, 0.0), (src_w - 1).to(tl.float32))
+            sy = tl.minimum(tl.maximum(sy, 0.0), (src_h - 1).to(tl.float32))
+
+            x0 = sx.to(tl.int32)
+            y0 = sy.to(tl.int32)
+            x1 = tl.minimum(x0 + 1, src_w - 1)
+            y1 = tl.minimum(y0 + 1, src_h - 1)
+            wx = sx - x0.to(tl.float32)
+            wy = sy - y0.to(tl.float32)
+
+            y00 = tl.load(src_base + y0 * src_stride + x0, mask=in_roi, other=0).to(tl.float32)
+            y01 = tl.load(src_base + y0 * src_stride + x1, mask=in_roi, other=0).to(tl.float32)
+            y10 = tl.load(src_base + y1 * src_stride + x0, mask=in_roi, other=0).to(tl.float32)
+            y11 = tl.load(src_base + y1 * src_stride + x1, mask=in_roi, other=0).to(tl.float32)
+            y_val = (1.0 - wy) * ((1.0 - wx) * y00 + wx * y01) + wy * ((1.0 - wx) * y10 + wx * y11)
+
+            half_w = src_w >> 1
+            half_h = src_h >> 1
+            uvx = tl.minimum(tl.maximum((sx + 0.5) * 0.5 - 0.5, 0.0), (half_w - 1).to(tl.float32))
+            uvy = tl.minimum(tl.maximum((sy + 0.5) * 0.5 - 0.5, 0.0), (half_h - 1).to(tl.float32))
+            ux0 = uvx.to(tl.int32)
+            uy0 = uvy.to(tl.int32)
+            ux1 = tl.minimum(ux0 + 1, half_w - 1)
+            uy1 = tl.minimum(uy0 + 1, half_h - 1)
+            uwx = uvx - ux0.to(tl.float32)
+            uwy = uvy - uy0.to(tl.float32)
+
+            uv_base = src_h * src_stride
+            off00 = uv_base + uy0 * src_stride + (ux0 << 1)
+            off01 = uv_base + uy0 * src_stride + (ux1 << 1)
+            off10 = uv_base + uy1 * src_stride + (ux0 << 1)
+            off11 = uv_base + uy1 * src_stride + (ux1 << 1)
+
+            u00 = tl.load(src_base + off00, mask=in_roi, other=128).to(tl.float32)
+            u01 = tl.load(src_base + off01, mask=in_roi, other=128).to(tl.float32)
+            u10 = tl.load(src_base + off10, mask=in_roi, other=128).to(tl.float32)
+            u11 = tl.load(src_base + off11, mask=in_roi, other=128).to(tl.float32)
+            u_val = (1.0 - uwy) * ((1.0 - uwx) * u00 + uwx * u01) + uwy * (
+                (1.0 - uwx) * u10 + uwx * u11
+            )
+
+            v00 = tl.load(src_base + off00 + 1, mask=in_roi, other=128).to(tl.float32)
+            v01 = tl.load(src_base + off01 + 1, mask=in_roi, other=128).to(tl.float32)
+            v10 = tl.load(src_base + off10 + 1, mask=in_roi, other=128).to(tl.float32)
+            v11 = tl.load(src_base + off11 + 1, mask=in_roi, other=128).to(tl.float32)
+            v_val = (1.0 - uwy) * ((1.0 - uwx) * v00 + uwx * v01) + uwy * (
+                (1.0 - uwx) * v10 + uwx * v11
+            )
+
+            yf = y_val - 16.0
+            uf = u_val - 128.0
+            vf = v_val - 128.0
+            r = tl.minimum(tl.maximum(1.164383 * yf + 1.596027 * vf, 0.0), 255.0) * scale
+            g = (
+                tl.minimum(tl.maximum(1.164383 * yf - 0.391762 * uf - 0.812968 * vf, 0.0), 255.0)
+                * scale
+            )
+            b = tl.minimum(tl.maximum(1.164383 * yf + 2.017232 * uf, 0.0), 255.0) * scale
+
+            r_out = tl.where(in_roi, r, pad_scaled)
+            g_out = tl.where(in_roi, g, pad_scaled)
+            b_out = tl.where(in_roi, b, pad_scaled)
+
+            base_out = out_ptr + b_idx * (3 * dst_hw)
+            tl.store(base_out + offs, r_out, mask=mask)
+            tl.store(base_out + dst_hw + offs, g_out, mask=mask)
+            tl.store(base_out + 2 * dst_hw + offs, b_out, mask=mask)
+
+        @triton.jit  # type: ignore[untyped-decorator]
+        def _nv12_batch_letterbox_chw_stacked_kernel(  # type: ignore[no-untyped-def]
+            base_nv12_ptr,
+            src_h,
+            src_w,
+            src_stride,
+            src_batch_stride,
+            dst_w,
+            dst_hw,
+            inv_sx,
+            inv_sy,
+            pad_x,
+            pad_y,
+            nw,
+            nh,
+            pad_scaled,
+            scale,
+            out_ptr,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            b_idx = tl.program_id(1)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < dst_hw
+            dy = offs // dst_w
+            dx = offs - dy * dst_w
+            in_roi = mask & (dx >= pad_x) & (dx < pad_x + nw) & (dy >= pad_y) & (dy < pad_y + nh)
+            src_base = base_nv12_ptr + b_idx * src_batch_stride
+            _nv12_sample_and_store_rgb_device(
+                src_base,
+                src_h,
+                src_w,
+                src_stride,
+                dst_hw,
+                offs,
+                dx,
+                dy,
+                in_roi,
+                mask,
+                inv_sx,
+                inv_sy,
+                pad_x,
+                pad_y,
+                pad_scaled,
+                scale,
+                out_ptr,
+                b_idx,
+            )
+
+        @triton.jit  # type: ignore[untyped-decorator]
+        def _nv12_batch_letterbox_chw_uniform_kernel(  # type: ignore[no-untyped-def]
+            ptrs_ptr,
+            src_h,
+            src_w,
+            src_stride,
+            dst_w,
+            dst_hw,
+            inv_sx,
+            inv_sy,
+            pad_x,
+            pad_y,
+            nw,
+            nh,
+            pad_scaled,
+            scale,
+            out_ptr,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            b_idx = tl.program_id(1)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < dst_hw
+            dy = offs // dst_w
+            dx = offs - dy * dst_w
+            in_roi = mask & (dx >= pad_x) & (dx < pad_x + nw) & (dy >= pad_y) & (dy < pad_y + nh)
+            addr = tl.load(ptrs_ptr + b_idx)
+            src_base = addr.to(tl.pointer_type(tl.uint8))
+            _nv12_sample_and_store_rgb_device(
+                src_base,
+                src_h,
+                src_w,
+                src_stride,
+                dst_hw,
+                offs,
+                dx,
+                dy,
+                in_roi,
+                mask,
+                inv_sx,
+                inv_sy,
+                pad_x,
+                pad_y,
+                pad_scaled,
+                scale,
+                out_ptr,
+                b_idx,
+            )
+
+        @triton.jit  # type: ignore[untyped-decorator]
+        def _nv12_batch_letterbox_chw_hetero_kernel(  # type: ignore[no-untyped-def]
+            ptrs_ptr,
+            meta_i32_ptr,
+            meta_f32_ptr,
+            dst_w,
+            dst_hw,
+            pad_scaled,
+            scale,
+            out_ptr,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            b_idx = tl.program_id(1)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < dst_hw
+
+            addr = tl.load(ptrs_ptr + b_idx)
+            src_base = addr.to(tl.pointer_type(tl.uint8))
+
+            i_base = b_idx * 7
+            src_h = tl.load(meta_i32_ptr + i_base + 0)
+            src_w = tl.load(meta_i32_ptr + i_base + 1)
+            src_stride = tl.load(meta_i32_ptr + i_base + 2)
+            pad_x = tl.load(meta_i32_ptr + i_base + 3)
+            pad_y = tl.load(meta_i32_ptr + i_base + 4)
+            nw = tl.load(meta_i32_ptr + i_base + 5)
+            nh = tl.load(meta_i32_ptr + i_base + 6)
+
+            f_base = b_idx * 2
+            inv_sx = tl.load(meta_f32_ptr + f_base + 0)
+            inv_sy = tl.load(meta_f32_ptr + f_base + 1)
+
+            dy = offs // dst_w
+            dx = offs - dy * dst_w
+            in_roi = mask & (dx >= pad_x) & (dx < pad_x + nw) & (dy >= pad_y) & (dy < pad_y + nh)
+            _nv12_sample_and_store_rgb_device(
+                src_base,
+                src_h,
+                src_w,
+                src_stride,
+                dst_hw,
+                offs,
+                dx,
+                dy,
+                in_roi,
+                mask,
+                inv_sx,
+                inv_sy,
+                pad_x,
+                pad_y,
+                pad_scaled,
+                scale,
+                out_ptr,
+                b_idx,
+            )
+
+        _TRITON_KERNELS = (
+            _nv12_to_rgb_chw_kernel,
+            _nv12_batch_to_rgb_chw_kernel,
+            _nv12_batch_letterbox_chw_uniform_kernel,
+            _nv12_batch_letterbox_chw_hetero_kernel,
+            _nv12_batch_letterbox_chw_stacked_kernel,
+            triton,
+        )
     except Exception:
-        _TRITON_KERNEL = None
-    return _TRITON_KERNEL
+        _TRITON_KERNELS = None
+    return _TRITON_KERNELS
+
+
+def _get_nv12_triton_kernel() -> tuple[Any, Any] | None:
+    tk = _get_nv12_triton_kernels()
+    if tk is None:
+        return None
+    return (tk[0], tk[5])
+
+
+def _validate_nv12_dims(tensor: Any) -> tuple[int, int]:
+    if tensor.ndim != 2:
+        raise ValueError(f"Expected 2D NV12 tensor (H*3//2, W), got {tuple(tensor.shape)}")
+    w = int(tensor.shape[1])
+    total_h = int(tensor.shape[0])
+    if w <= 0 or w % 2 != 0:
+        raise ValueError(f"Invalid NV12 width {w} (must be positive and even)")
+    if (total_h * 2) % 3 != 0:
+        raise ValueError(f"Invalid NV12 height {total_h} (must satisfy H*3//2)")
+    h = (total_h * 2) // 3
+    if h % 2 != 0:
+        raise ValueError(f"Invalid decoded Y height {h} (must be even for NV12)")
+    return h, w
 
 
 def _nv12_to_rgb_torch(nv12_u8: Any, *, scale: float, out: Any, torch_mod: Any) -> None:
@@ -97,17 +410,7 @@ def nv12_to_rgb_chw(
     dtype: Any | None = None,
 ) -> Any:
     """Convert contiguous ``(H*3//2, W)`` uint8 NV12 tensor into ``(3, H, W)`` RGB."""
-    if nv12_u8.ndim != 2:
-        raise ValueError(f"Expected 2D NV12 tensor (H*3//2, W), got {tuple(nv12_u8.shape)}")
-    w = int(nv12_u8.shape[1])
-    total_h = int(nv12_u8.shape[0])
-    if w <= 0 or w % 2 != 0:
-        raise ValueError(f"Invalid NV12 width {w} (must be positive and even)")
-    if (total_h * 2) % 3 != 0:
-        raise ValueError(f"Invalid NV12 height {total_h} (must satisfy H*3//2)")
-    h = (total_h * 2) // 3
-    if h % 2 != 0:
-        raise ValueError(f"Invalid decoded Y height {h} (must be even for NV12)")
+    h, w = _validate_nv12_dims(nv12_u8)
     import torch
 
     src = nv12_u8.contiguous() if not nv12_u8.is_contiguous() else nv12_u8
@@ -117,7 +420,7 @@ def nv12_to_rgb_chw(
     if out is None:
         out = torch.empty((3, h, w), dtype=target_dtype, device=src.device)
 
-    tk = _get_nv12_triton_kernel() if src.is_cuda else None
+    tk = _get_nv12_triton_kernel() if getattr(src, "is_cuda", False) else None
     if tk is not None:
         kernel, triton = tk
         hw = h * w
@@ -131,12 +434,252 @@ def nv12_to_rgb_chw(
 
 
 def nv12_batch_to_rgb_scaled(
-    nv12_frames: Sequence[Any],
+    nv12_frames: Any,
     out_batch: Any,
     *,
     scale: float = 1.0 / 255.0,
 ) -> Any:
     """Write N NV12 ``(H*3//2, W)`` frames directly into preallocated ``(N, 3, H, W)`` buffer."""
-    for b_idx, fr in enumerate(nv12_frames):
+    frames_any: Any = nv12_frames
+    n = len(frames_any)
+    if n == 0:
+        return out_batch
+
+    import torch
+
+    tk = _get_nv12_triton_kernels()
+    is_stacked = hasattr(frames_any, "ndim") and int(frames_any.ndim) == 3
+    if is_stacked and tk is not None and getattr(frames_any, "is_cuda", False):
+        if getattr(out_batch, "is_cuda", False) and frames_any.device != out_batch.device:
+            raise ValueError(f"Expected NV12 frames on {out_batch.device}, got {frames_any.device}")
+        h, w = _validate_nv12_dims(frames_any[0])
+        src = frames_any if frames_any.is_contiguous() else frames_any.contiguous()
+        hw = h * w
+        src_batch_stride = int(src.stride(0))
+        block = 1024
+        triton = tk[5]
+        grid = (triton.cdiv(hw, block), n)
+        tk[1][grid](src, out_batch, w, hw, src_batch_stride, float(scale), BLOCK_SIZE=block)
+        return out_batch
+
+    if tk is not None and getattr(out_batch, "is_cuda", False):
+        for fr in frames_any:
+            if not getattr(fr, "is_cuda", False) or fr.device != out_batch.device:
+                raise ValueError(
+                    f"Expected all NV12 tensors on CUDA device {out_batch.device}, "
+                    f"got {getattr(fr, 'device', 'unknown')}"
+                )
+        # Single batched launch when all frames share identical dimensions
+        dims = [_validate_nv12_dims(fr) for fr in frames_any]
+        if all(d == dims[0] for d in dims):
+            h, w = dims[0]
+            if tuple(out_batch.shape) == (n, 3, h, w):
+                srcs = [fr if fr.is_contiguous() else fr.contiguous() for fr in frames_any]
+                ptrs_t = torch.tensor(
+                    [int(fr.data_ptr()) for fr in srcs],
+                    dtype=torch.int64,
+                    device=out_batch.device,
+                )
+                hw = h * w
+                block = 1024
+                triton = tk[5]
+                grid = (triton.cdiv(hw, block), n)
+                tk[2][grid](
+                    ptrs_t,
+                    h,
+                    w,
+                    w,
+                    w,
+                    hw,
+                    1.0,
+                    1.0,
+                    0,
+                    0,
+                    w,
+                    h,
+                    0.0,
+                    float(scale),
+                    out_batch,
+                    BLOCK_SIZE=block,
+                )
+                return out_batch
+
+    for b_idx, fr in enumerate(frames_any):
         nv12_to_rgb_chw(fr, out=out_batch[b_idx], scale=scale, dtype=out_batch.dtype)
     return out_batch
+
+
+def nv12_batch_letterbox_chw(
+    nv12_batch: Any,
+    dst_h: int,
+    dst_w: int,
+    *,
+    out: Any | None = None,
+    pad_value: float = 114.0,
+    scale: float = 1.0 / 255.0,
+    dtype: Any | None = None,
+) -> Any:
+    """Fused 1-pass batched NV12 resize + letterbox + BT.601 YUV->RGB + normalize into ``out``."""
+    import torch
+
+    batch_any: Any = nv12_batch
+    is_stacked = hasattr(batch_any, "ndim") and int(batch_any.ndim) == 3
+    n = int(batch_any.shape[0]) if is_stacked else len(batch_any)
+    target_h = int(dst_h)
+    target_w = int(dst_w)
+    if target_h <= 0 or target_w <= 0:
+        raise ValueError(f"Invalid target letterbox dimensions: {(target_h, target_w)}")
+    if n == 0:
+        target_dtype = dtype or (out.dtype if out is not None else torch.float32)
+        if out is not None:
+            return out
+        return torch.empty((0, 3, target_h, target_w), dtype=target_dtype)
+
+    first_frame = batch_any[0]
+    default_device = out.device if out is not None else getattr(first_frame, "device", "cpu")
+    target_dtype = dtype or (out.dtype if out is not None else torch.float32)
+    if out is not None and tuple(out.shape) != (n, 3, target_h, target_w):
+        raise ValueError(
+            f"Expected out buffer shape {(n, 3, target_h, target_w)}, got {tuple(out.shape)}"
+        )
+    if out is None:
+        out = torch.empty((n, 3, target_h, target_w), dtype=target_dtype, device=default_device)
+
+    pad_scaled = float(pad_value) * float(scale)
+
+    if is_stacked:
+        h0, w0 = _validate_nv12_dims(first_frame)
+        hw_list = [(h0, w0)] * n
+        srcs: list[Any] = [batch_any]
+    else:
+        hw_list = [_validate_nv12_dims(fr) for fr in batch_any]
+        srcs = [fr if fr.is_contiguous() else fr.contiguous() for fr in batch_any]
+
+    all_same_hw = all(hw == hw_list[0] for hw in hw_list)
+    tk = _get_nv12_triton_kernels() if getattr(out, "is_cuda", False) else None
+    if tk is not None:
+        if is_stacked:
+            if not getattr(batch_any, "is_cuda", False) or batch_any.device != out.device:
+                raise ValueError(
+                    f"Expected stacked NV12 batch on CUDA device {out.device}, "
+                    f"got {getattr(batch_any, 'device', 'unknown')}"
+                )
+        else:
+            for fr in srcs:
+                if not getattr(fr, "is_cuda", False) or fr.device != out.device:
+                    raise ValueError(
+                        f"Expected all NV12 tensors on CUDA device {out.device}, "
+                        f"got {getattr(fr, 'device', 'unknown')}"
+                    )
+        triton = tk[5]
+        dst_hw = target_h * target_w
+        block = 1024
+        grid = (triton.cdiv(dst_hw, block), n)
+        if all_same_hw:
+            src_h, src_w = hw_list[0]
+            lb_scale = min(target_h / src_h, target_w / src_w)
+            nw = max(1, round(src_w * lb_scale))
+            nh = max(1, round(src_h * lb_scale))
+            left = round(((target_w - nw) / 2.0) - 0.1)
+            top = round(((target_h - nh) / 2.0) - 0.1)
+            inv_sx = float(src_w) / float(nw)
+            inv_sy = float(src_h) / float(nh)
+
+            if is_stacked:
+                src_s = batch_any if batch_any.is_contiguous() else batch_any.contiguous()
+                tk[4][grid](
+                    src_s,
+                    src_h,
+                    src_w,
+                    int(src_s.stride(1)),
+                    int(src_s.stride(0)),
+                    target_w,
+                    dst_hw,
+                    inv_sx,
+                    inv_sy,
+                    left,
+                    top,
+                    nw,
+                    nh,
+                    pad_scaled,
+                    float(scale),
+                    out,
+                    BLOCK_SIZE=block,
+                )
+            else:
+                ptrs_t = torch.tensor(
+                    [int(fr.data_ptr()) for fr in srcs],
+                    dtype=torch.int64,
+                    device=out.device,
+                )
+                tk[2][grid](
+                    ptrs_t,
+                    src_h,
+                    src_w,
+                    src_w,
+                    target_w,
+                    dst_hw,
+                    inv_sx,
+                    inv_sy,
+                    left,
+                    top,
+                    nw,
+                    nh,
+                    pad_scaled,
+                    float(scale),
+                    out,
+                    BLOCK_SIZE=block,
+                )
+            return out
+
+        meta_i32_host: list[int] = []
+        meta_f32_host: list[float] = []
+        for src_h, src_w in hw_list:
+            lb_scale = min(target_h / src_h, target_w / src_w)
+            nw = max(1, round(src_w * lb_scale))
+            nh = max(1, round(src_h * lb_scale))
+            left = round(((target_w - nw) / 2.0) - 0.1)
+            top = round(((target_h - nh) / 2.0) - 0.1)
+            meta_i32_host.extend([src_h, src_w, src_w, left, top, nw, nh])
+            meta_f32_host.extend([float(src_w) / float(nw), float(src_h) / float(nh)])
+
+        ptrs_t = torch.tensor(
+            [int(fr.data_ptr()) for fr in srcs],
+            dtype=torch.int64,
+            device=out.device,
+        )
+        meta_i32_t = torch.tensor(meta_i32_host, dtype=torch.int32, device=out.device)
+        meta_f32_t = torch.tensor(meta_f32_host, dtype=torch.float32, device=out.device)
+        tk[3][grid](
+            ptrs_t,
+            meta_i32_t,
+            meta_f32_t,
+            target_w,
+            dst_hw,
+            pad_scaled,
+            float(scale),
+            out,
+            BLOCK_SIZE=block,
+        )
+        return out
+
+    # Pure-PyTorch fallback (CPU or Triton unavailable)
+    import torch.nn.functional as f_mod
+
+    out.fill_(pad_scaled)
+    for b_idx in range(n):
+        fr = nv12_batch[b_idx]
+        src_h, src_w = hw_list[b_idx]
+        rgb = torch.empty((3, src_h, src_w), dtype=torch.float32, device=out.device)
+        _nv12_to_rgb_torch(fr, scale=scale, out=rgb, torch_mod=torch)
+        lb_scale = min(target_h / src_h, target_w / src_w)
+        nw = max(1, round(src_w * lb_scale))
+        nh = max(1, round(src_h * lb_scale))
+        left = round(((target_w - nw) / 2.0) - 0.1)
+        top = round(((target_h - nh) / 2.0) - 0.1)
+        if (src_h, src_w) != (nh, nw):
+            rgb = f_mod.interpolate(
+                rgb.unsqueeze(0), size=(nh, nw), mode="bilinear", align_corners=False
+            ).squeeze(0)
+        out[b_idx, :, top : top + nh, left : left + nw].copy_(rgb.to(dtype=out.dtype))
+    return out

@@ -189,6 +189,12 @@ def decode_yolo_outputs(
     cls_scores = preds[:, 4:]
     if class_indices is not None:
         selected = list(class_indices)
+        if not selected:
+            return (
+                np.zeros((0, 4), dtype=np.float32),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0,), dtype=np.int64),
+            )
         sub_scores = cls_scores[:, selected]
         local_cls = np.argmax(sub_scores, axis=1)
         confs = sub_scores[np.arange(sub_scores.shape[0]), local_cls]
@@ -217,7 +223,24 @@ def decode_yolo_outputs(
     boxes = np.stack([cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5], axis=1)
 
     if agnostic_nms:
-        keep = numpy_nms(boxes, confs, iou_thres)
+        if hasattr(cv2.dnn, "NMSBoxes"):
+            xywh_tl = np.column_stack((cx - bw * 0.5, cy - bh * 0.5, bw, bh))
+            raw_keep = cv2.dnn.NMSBoxes(xywh_tl.tolist(), confs.tolist(), 0.0, float(iou_thres))
+            keep = [int(i) for i in np.asarray(raw_keep).reshape(-1)]
+            keep.sort(key=lambda idx: float(confs[idx]), reverse=True)
+        else:
+            keep = numpy_nms(boxes, confs, iou_thres)
+    elif hasattr(cv2.dnn, "NMSBoxesBatched"):
+        xywh_tl = np.column_stack((cx - bw * 0.5, cy - bh * 0.5, bw, bh))
+        raw_keep = cv2.dnn.NMSBoxesBatched(
+            xywh_tl.tolist(),
+            confs.tolist(),
+            cls_ids.tolist(),
+            0.0,
+            float(iou_thres),
+        )
+        keep = [int(i) for i in np.asarray(raw_keep).reshape(-1)]
+        keep.sort(key=lambda idx: float(confs[idx]), reverse=True)
     else:
         keep_indices: list[int] = []
         for cid in np.unique(cls_ids):
@@ -234,6 +257,7 @@ def decode_yolo_outputs(
         cls_ids[keep].astype(np.int64),
         info,
         max_det,
+        already_sorted=True,
     )
 
 
@@ -243,6 +267,8 @@ def _unletterbox_and_clip(
     cls_ids: np.ndarray,
     info: LetterboxInfo,
     max_det: int,
+    *,
+    already_sorted: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if boxes.shape[0] == 0:
         return (
@@ -258,5 +284,7 @@ def _unletterbox_and_clip(
     out_boxes[:, [0, 2]] = np.clip(out_boxes[:, [0, 2]], 0.0, float(src_w))
     out_boxes[:, [1, 3]] = np.clip(out_boxes[:, [1, 3]], 0.0, float(src_h))
 
+    if already_sorted:
+        return out_boxes[:max_det], confs[:max_det], cls_ids[:max_det]
     order = np.argsort(-confs, kind="mergesort")[:max_det]
     return out_boxes[order], confs[order], cls_ids[order]
