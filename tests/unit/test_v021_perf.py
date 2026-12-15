@@ -442,3 +442,21 @@ def test_rust_multicam_engine_batch_packed_analytics_and_reset() -> None:
     assert totals["line0"]["in"][0] == 1
     engine.reset()
     assert engine.pop_all_closed_tracks() == []
+    assert engine.flow_totals(0) == {"line0": {"in": {}, "out": {}}}
+
+    with pytest.raises(ValueError, match=r"\(N, 5\)"):
+        engine.step_batch_packed(
+            cam_indices=[0],
+            frame_indices=[0],
+            ts_ms_list=[0],
+            clip_times=[0.0],
+            did_detect=[True],
+            det_slot_for_cam=[0],
+            detect_stride=1,
+            analytics_on_detect_only=False,
+            need_reid=False,
+            build_overlay=False,
+            det_boxes=np.zeros((0, 3), dtype=np.float32),
+            det_classes=np.zeros((0,), dtype=np.int64),
+            det_offsets=[0, 0],
+        )

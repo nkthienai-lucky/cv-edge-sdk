@@ -384,6 +384,22 @@ impl RustCamAnalytics {
         }
     }
 
+    fn reset(&mut self) {
+        self.speed_hist.clear();
+        self.speed_last_seen.clear();
+        self.line_anchors.clear();
+        self.line_last_cross.clear();
+        self.line_last_seen.clear();
+        for pair in &mut self.line_totals {
+            pair[0].clear();
+            pair[1].clear();
+        }
+        self.fsm_entries.clear();
+        self.world_trajectories.clear();
+        self.fsm_last_seen.clear();
+        self.last_prune_ts_ms = 0;
+    }
+
     fn evaluate_point(&self, u: f64, v: f64) -> (Option<(f64, f64)>, bool, bool) {
         let homo = &self.cfg.homography;
         let in_roi = if homo.speed_roi_px.len() < 3 {
@@ -1608,7 +1624,7 @@ impl PyRustMultiCamEngine {
                 return Err(PyValueError::new_err(format!("cam_idx out of bounds: {cidx}")));
             }
         }
-        if det_boxes.shape().len() != 2 || (det_boxes.shape()[0] > 0 && det_boxes.shape()[1] != 5) {
+        if det_boxes.shape().len() != 2 || det_boxes.shape()[1] != 5 {
             return Err(PyValueError::new_err("det_boxes must have shape (N, 5)"));
         }
         if det_classes.shape().len() != 1 || det_classes.shape()[0] != det_boxes.shape()[0] {
@@ -1737,6 +1753,9 @@ impl PyRustMultiCamEngine {
             cam.tracker.reset();
             cam.last_speed_by_tid.clear();
             cam.kinematics.clear();
+            if let Some(ana) = cam.analytics.as_mut() {
+                ana.reset();
+            }
         }
     }
 }
@@ -1884,5 +1903,14 @@ mod tests {
         assert!(viol_types.contains(&"WRONG_WAY".to_string()));
         assert!(viol_types.contains(&"WRONG_LANE".to_string()));
         assert!(viol_types.contains(&"OVERSPEED".to_string()));
+
+        if let Some(ana) = slot.analytics.as_mut() {
+            assert_eq!(ana.line_totals[0][0].get(&0).copied(), Some(1));
+            ana.reset();
+            assert!(ana.line_totals[0][0].is_empty());
+            assert!(ana.speed_hist.is_empty());
+            assert!(ana.fsm_entries.is_empty());
+            assert_eq!(ana.last_prune_ts_ms, 0);
+        }
     }
 }
