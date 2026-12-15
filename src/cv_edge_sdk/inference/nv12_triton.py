@@ -353,12 +353,102 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
                 b_idx,
             )
 
+        @triton.jit  # type: ignore[untyped-decorator]
+        def _nv12_resize_kernel(  # type: ignore[no-untyped-def]
+            src_ptr,
+            dst_ptr,
+            src_h,
+            src_w,
+            src_stride,
+            dst_h,
+            dst_w,
+            dst_stride,
+            dst_hw,
+            inv_sx,
+            inv_sy,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+
+            # Y plane bilinear resize
+            y_mask = offs < dst_hw
+            dy = offs // dst_w
+            dx = offs - dy * dst_w
+            sx = (dx.to(tl.float32) + 0.5) * inv_sx - 0.5
+            sy = (dy.to(tl.float32) + 0.5) * inv_sy - 0.5
+            sx = tl.minimum(tl.maximum(sx, 0.0), (src_w - 1).to(tl.float32))
+            sy = tl.minimum(tl.maximum(sy, 0.0), (src_h - 1).to(tl.float32))
+            x0 = sx.to(tl.int32)
+            y0 = sy.to(tl.int32)
+            x1 = tl.minimum(x0 + 1, src_w - 1)
+            y1 = tl.minimum(y0 + 1, src_h - 1)
+            wx = sx - x0.to(tl.float32)
+            wy = sy - y0.to(tl.float32)
+
+            y00 = tl.load(src_ptr + y0 * src_stride + x0, mask=y_mask, other=0).to(tl.float32)
+            y01 = tl.load(src_ptr + y0 * src_stride + x1, mask=y_mask, other=0).to(tl.float32)
+            y10 = tl.load(src_ptr + y1 * src_stride + x0, mask=y_mask, other=0).to(tl.float32)
+            y11 = tl.load(src_ptr + y1 * src_stride + x1, mask=y_mask, other=0).to(tl.float32)
+            y_val = (1.0 - wy) * ((1.0 - wx) * y00 + wx * y01) + wy * ((1.0 - wx) * y10 + wx * y11)
+            y_u8 = tl.minimum(tl.maximum(y_val + 0.5, 0.0), 255.0).to(tl.uint8)
+            tl.store(dst_ptr + dy * dst_stride + dx, y_u8, mask=y_mask)
+
+            # UV interleaved plane bilinear resize (1/4 pixels)
+            dst_uv_hw = dst_hw >> 2
+            uv_mask = offs < dst_uv_hw
+            half_dw = dst_w >> 1
+            half_sw = src_w >> 1
+            half_sh = src_h >> 1
+            ud_y = offs // half_dw
+            ud_x = offs - ud_y * half_dw
+
+            usx = (ud_x.to(tl.float32) + 0.5) * inv_sx - 0.5
+            usy = (ud_y.to(tl.float32) + 0.5) * inv_sy - 0.5
+            usx = tl.minimum(tl.maximum(usx, 0.0), (half_sw - 1).to(tl.float32))
+            usy = tl.minimum(tl.maximum(usy, 0.0), (half_sh - 1).to(tl.float32))
+            ux0 = usx.to(tl.int32)
+            uy0 = usy.to(tl.int32)
+            ux1 = tl.minimum(ux0 + 1, half_sw - 1)
+            uy1 = tl.minimum(uy0 + 1, half_sh - 1)
+            uwx = usx - ux0.to(tl.float32)
+            uwy = usy - uy0.to(tl.float32)
+
+            uv_base = src_h * src_stride
+            o00 = uv_base + uy0 * src_stride + (ux0 << 1)
+            o01 = uv_base + uy0 * src_stride + (ux1 << 1)
+            o10 = uv_base + uy1 * src_stride + (ux0 << 1)
+            o11 = uv_base + uy1 * src_stride + (ux1 << 1)
+
+            u00 = tl.load(src_ptr + o00, mask=uv_mask, other=128).to(tl.float32)
+            u01 = tl.load(src_ptr + o01, mask=uv_mask, other=128).to(tl.float32)
+            u10 = tl.load(src_ptr + o10, mask=uv_mask, other=128).to(tl.float32)
+            u11 = tl.load(src_ptr + o11, mask=uv_mask, other=128).to(tl.float32)
+            u_val = (1.0 - uwy) * ((1.0 - uwx) * u00 + uwx * u01) + uwy * (
+                (1.0 - uwx) * u10 + uwx * u11
+            )
+
+            v00 = tl.load(src_ptr + o00 + 1, mask=uv_mask, other=128).to(tl.float32)
+            v01 = tl.load(src_ptr + o01 + 1, mask=uv_mask, other=128).to(tl.float32)
+            v10 = tl.load(src_ptr + o10 + 1, mask=uv_mask, other=128).to(tl.float32)
+            v11 = tl.load(src_ptr + o11 + 1, mask=uv_mask, other=128).to(tl.float32)
+            v_val = (1.0 - uwy) * ((1.0 - uwx) * v00 + uwx * v01) + uwy * (
+                (1.0 - uwx) * v10 + uwx * v11
+            )
+
+            dst_uv_off = dst_h * dst_stride + ud_y * dst_stride + (ud_x << 1)
+            u_u8 = tl.minimum(tl.maximum(u_val + 0.5, 0.0), 255.0).to(tl.uint8)
+            v_u8 = tl.minimum(tl.maximum(v_val + 0.5, 0.0), 255.0).to(tl.uint8)
+            tl.store(dst_ptr + dst_uv_off, u_u8, mask=uv_mask)
+            tl.store(dst_ptr + dst_uv_off + 1, v_u8, mask=uv_mask)
+
         _TRITON_KERNELS = (
             _nv12_to_rgb_chw_kernel,
             _nv12_batch_to_rgb_chw_kernel,
             _nv12_batch_letterbox_chw_uniform_kernel,
             _nv12_batch_letterbox_chw_hetero_kernel,
             _nv12_batch_letterbox_chw_stacked_kernel,
+            _nv12_resize_kernel,
             triton,
         )
     except Exception:
@@ -370,7 +460,7 @@ def _get_nv12_triton_kernel() -> tuple[Any, Any] | None:
     tk = _get_nv12_triton_kernels()
     if tk is None:
         return None
-    return (tk[0], tk[5])
+    return (tk[0], tk[-1])
 
 
 def _validate_nv12_dims(tensor: Any) -> tuple[int, int]:
@@ -380,11 +470,11 @@ def _validate_nv12_dims(tensor: Any) -> tuple[int, int]:
     total_h = int(tensor.shape[0])
     if w <= 0 or w % 2 != 0:
         raise ValueError(f"Invalid NV12 width {w} (must be positive and even)")
-    if (total_h * 2) % 3 != 0:
-        raise ValueError(f"Invalid NV12 height {total_h} (must satisfy H*3//2)")
+    if total_h <= 0 or (total_h * 2) % 3 != 0:
+        raise ValueError(f"Invalid NV12 height {total_h} (must be positive and satisfy H*3//2)")
     h = (total_h * 2) // 3
-    if h % 2 != 0:
-        raise ValueError(f"Invalid decoded Y height {h} (must be even for NV12)")
+    if h <= 0 or h % 2 != 0:
+        raise ValueError(f"Invalid decoded Y height {h} (must be positive and even for NV12)")
     return h, w
 
 
@@ -457,7 +547,7 @@ def nv12_batch_to_rgb_scaled(
         hw = h * w
         src_batch_stride = int(src.stride(0))
         block = 1024
-        triton = tk[5]
+        triton = tk[-1]
         grid = (triton.cdiv(hw, block), n)
         tk[1][grid](src, out_batch, w, hw, src_batch_stride, float(scale), BLOCK_SIZE=block)
         return out_batch
@@ -482,7 +572,7 @@ def nv12_batch_to_rgb_scaled(
                 )
                 hw = h * w
                 block = 1024
-                triton = tk[5]
+                triton = tk[-1]
                 grid = (triton.cdiv(hw, block), n)
                 tk[2][grid](
                     ptrs_t,
@@ -571,7 +661,7 @@ def nv12_batch_letterbox_chw(
                         f"Expected all NV12 tensors on CUDA device {out.device}, "
                         f"got {getattr(fr, 'device', 'unknown')}"
                     )
-        triton = tk[5]
+        triton = tk[-1]
         dst_hw = target_h * target_w
         block = 1024
         grid = (triton.cdiv(dst_hw, block), n)
@@ -683,3 +773,72 @@ def nv12_batch_letterbox_chw(
             ).squeeze(0)
         out[b_idx, :, top : top + nh, left : left + nw].copy_(rgb.to(dtype=out.dtype))
     return out
+
+
+def nv12_resize_gpu(
+    src_nv12: Any,
+    dst_nv12: Any,
+) -> Any:
+    """Resize uint8 NV12 ``(Hs*3//2, Ws)`` directly into uint8 NV12 ``(Hd*3//2, Wd)``."""
+    src_h, src_w = _validate_nv12_dims(src_nv12)
+    dst_h, dst_w = _validate_nv12_dims(dst_nv12)
+    src_dev = getattr(src_nv12, "device", None)
+    dst_dev = getattr(dst_nv12, "device", None)
+    if src_dev != dst_dev:
+        raise ValueError(f"src_nv12 and dst_nv12 must share device, got {src_dev} vs {dst_dev}")
+    if (src_h, src_w) == (dst_h, dst_w):
+        dst_nv12.copy_(src_nv12, non_blocking=True)
+        return dst_nv12
+
+    src = src_nv12 if src_nv12.is_contiguous() else src_nv12.contiguous()
+    if not dst_nv12.is_contiguous():
+        raise ValueError("dst_nv12 must be contiguous for nv12_resize_gpu")
+
+    import torch
+
+    tk = (
+        _get_nv12_triton_kernels()
+        if (getattr(src, "is_cuda", False) and getattr(dst_nv12, "is_cuda", False))
+        else None
+    )
+    if tk is not None:
+        triton = tk[-1]
+        dst_hw = dst_h * dst_w
+        block = 1024
+        grid = (triton.cdiv(dst_hw, block),)
+        tk[5][grid](
+            src,
+            dst_nv12,
+            src_h,
+            src_w,
+            int(src.stride(0)),
+            dst_h,
+            dst_w,
+            int(dst_nv12.stride(0)),
+            dst_hw,
+            float(src_w) / float(dst_w),
+            float(src_h) / float(dst_h),
+            BLOCK_SIZE=block,
+        )
+        return dst_nv12
+
+    # Pure-PyTorch fallback (CPU or Triton unavailable)
+    import torch.nn.functional as f_mod
+
+    y_f = src[:src_h, :].to(dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+    y_res = f_mod.interpolate(y_f, size=(dst_h, dst_w), mode="bilinear", align_corners=False)
+    dst_nv12[:dst_h, :].copy_(y_res.squeeze(0).squeeze(0).clamp(0.0, 255.0).round().to(torch.uint8))
+
+    uv_f = (
+        src[src_h:, :]
+        .reshape(src_h // 2, src_w // 2, 2)
+        .permute(2, 0, 1)
+        .unsqueeze(0)
+        .to(dtype=torch.float32)
+    )
+    uv_res = f_mod.interpolate(
+        uv_f, size=(dst_h // 2, dst_w // 2), mode="bilinear", align_corners=False
+    )
+    uv_u8 = uv_res.squeeze(0).permute(1, 2, 0).clamp(0.0, 255.0).round().to(torch.uint8)
+    dst_nv12[dst_h:, :].copy_(uv_u8.reshape(dst_h // 2, dst_w))
+    return dst_nv12

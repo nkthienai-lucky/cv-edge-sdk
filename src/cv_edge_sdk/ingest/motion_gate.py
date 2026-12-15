@@ -56,22 +56,7 @@ class MotionGate:
         self._hold_remaining = 0
         self._skipped_streak = 0
 
-    def evaluate(self, frame_bgr: np.ndarray) -> MotionGateDecision:
-        """Evaluate whether detector inference should run for the given BGR frame."""
-        if not self.config.enabled:
-            return MotionGateDecision(
-                should_run_detector=True,
-                changed_ratio=1.0,
-                reason="disabled",
-                skipped_streak=0,
-            )
-
-        resized = cv2.resize(
-            frame_bgr,
-            (self.config.downscale_width, self.config.downscale_height),
-            interpolation=cv2.INTER_AREA,
-        )
-        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    def _evaluate_gray_downscaled(self, gray: np.ndarray) -> MotionGateDecision:
         if self.config.blur_ksize is not None:
             k = int(self.config.blur_ksize)
             gray = cv2.GaussianBlur(gray, (k, k), 0.0)
@@ -89,7 +74,10 @@ class MotionGate:
 
         diff = cv2.absdiff(gray, self._prev_gray)
         self._prev_gray = gray
-        changed_ratio = float(np.mean(diff >= self.config.pixel_diff_threshold))
+        _, mask_u8 = cv2.threshold(
+            diff, self.config.pixel_diff_threshold - 1, 255, cv2.THRESH_BINARY
+        )
+        changed_ratio = float(cv2.countNonZero(mask_u8)) / float(diff.size)
 
         if changed_ratio >= self.config.min_changed_ratio:
             self._hold_remaining = self.config.hold_frames
@@ -127,3 +115,46 @@ class MotionGate:
             reason="static_skip",
             skipped_streak=self._skipped_streak,
         )
+
+    def evaluate_luma(self, y_plane: np.ndarray) -> MotionGateDecision:
+        """Evaluate motion directly on a 2D uint8 grayscale/NV12 Y-plane (skips BGR2GRAY)."""
+        if not self.config.enabled:
+            return MotionGateDecision(
+                should_run_detector=True,
+                changed_ratio=1.0,
+                reason="disabled",
+                skipped_streak=0,
+            )
+        if y_plane.ndim != 2:
+            raise ValueError(f"Expected 2D Y-plane array, got shape {y_plane.shape}")
+        gray = (
+            cv2.resize(
+                y_plane,
+                (self.config.downscale_width, self.config.downscale_height),
+                interpolation=cv2.INTER_AREA,
+            )
+            if (
+                int(y_plane.shape[1]) != self.config.downscale_width
+                or int(y_plane.shape[0]) != self.config.downscale_height
+            )
+            else y_plane.copy()
+        )
+        return self._evaluate_gray_downscaled(gray)
+
+    def evaluate(self, frame_bgr: np.ndarray) -> MotionGateDecision:
+        """Evaluate whether detector inference should run for the given BGR frame."""
+        if not self.config.enabled:
+            return MotionGateDecision(
+                should_run_detector=True,
+                changed_ratio=1.0,
+                reason="disabled",
+                skipped_streak=0,
+            )
+
+        resized = cv2.resize(
+            frame_bgr,
+            (self.config.downscale_width, self.config.downscale_height),
+            interpolation=cv2.INTER_AREA,
+        )
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        return self._evaluate_gray_downscaled(gray)

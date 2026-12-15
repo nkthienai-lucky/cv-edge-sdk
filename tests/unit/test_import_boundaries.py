@@ -18,6 +18,7 @@ GPU_ALLOWED_FILES = {
     "src/cv_edge_sdk/inference/multi_tensor.py",
     "src/cv_edge_sdk/inference/nv12_triton.py",
     "src/cv_edge_sdk/ingest/nvdec_zero_copy.py",
+    "src/cv_edge_sdk/ingest/gpu_motion_gate.py",
     "src/cv_edge_sdk/reid/gpu_zero_copy.py",
     "src/cv_edge_sdk/export/trt_builder.py",
 }
