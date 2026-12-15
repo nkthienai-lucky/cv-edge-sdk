@@ -8,7 +8,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 
@@ -23,33 +23,53 @@ class SQLiteWalConnection:
         busy_timeout_ms: int = 5000,
         synchronous: str = "NORMAL",
         foreign_keys: bool = False,
+        temp_store: str = "MEMORY",
+        mmap_size_bytes: int = 67_108_864,
+        cache_size_kib: int = 16_384,
+        wal_autocheckpoint: int = 1000,
         row_factory: Any = None,
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._raw_path = str(db_path)
-        self._is_memory = self._raw_path == ":memory:"
+        self._is_uri = self._raw_path.startswith("file:")
+        self._is_memory = (
+            self._raw_path == ":memory:"
+            or self._raw_path.startswith("file::memory:")
+            or "mode=memory" in self._raw_path
+        )
         self._registry = registry
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._closed = False
 
-        if not self._is_memory:
+        if not self._is_memory and not self._is_uri:
             Path(self._raw_path).parent.mkdir(parents=True, exist_ok=True)
 
+        conn: sqlite3.Connection | None = None
         try:
-            self._conn = sqlite3.connect(
+            conn = sqlite3.connect(
                 self._raw_path,
                 isolation_level=None,
                 check_same_thread=False,
+                uri=self._is_uri,
             )
             if row_factory is not None:
-                self._conn.row_factory = row_factory
+                conn.row_factory = row_factory
             if not self._is_memory:
-                self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute(f"PRAGMA synchronous={synchronous}")
-            self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-            self._conn.execute(f"PRAGMA foreign_keys={'ON' if foreign_keys else 'OFF'}")
+                conn.execute("PRAGMA journal_mode=WAL")
+                if int(mmap_size_bytes) > 0:
+                    conn.execute(f"PRAGMA mmap_size={int(mmap_size_bytes)}")
+                conn.execute(f"PRAGMA wal_autocheckpoint={int(wal_autocheckpoint)}")
+            conn.execute(f"PRAGMA synchronous={synchronous}")
+            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            conn.execute(f"PRAGMA temp_store={temp_store}")
+            if int(cache_size_kib) > 0:
+                conn.execute(f"PRAGMA cache_size=-{int(cache_size_kib)}")
+            conn.execute(f"PRAGMA foreign_keys={'ON' if foreign_keys else 'OFF'}")
+            self._conn = conn
         except sqlite3.Error as exc:
+            if conn is not None:
+                conn.close()
             raise AppError(
                 "CV_API_001",
                 f"Failed to initialize SQLite connection ({self._raw_path}): {exc}",
@@ -79,6 +99,22 @@ class SQLiteWalConnection:
         """Return active SQLite journal_mode pragma."""
         row = self.fetchone("PRAGMA journal_mode")
         return str(row[0]).lower() if row else ""
+
+    def checkpoint(
+        self, mode: Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"] = "PASSIVE"
+    ) -> tuple[int, int, int]:
+        """Trigger a WAL checkpoint returning (busy, log_frames, checkpointed_frames)."""
+        mode_u = str(mode).upper()
+        if mode_u not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise AppError(
+                "CV_API_001",
+                f"Invalid WAL checkpoint mode: {mode!r}",
+                registry=self._registry,
+            )
+        row = self.fetchone(f"PRAGMA wal_checkpoint({mode_u})")
+        if not row or len(row) < 3:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
         with self._lock:

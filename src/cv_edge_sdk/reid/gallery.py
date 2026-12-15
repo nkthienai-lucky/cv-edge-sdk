@@ -88,6 +88,51 @@ class VectorGalleryProtocol(Protocol):
     def clear(self) -> None: ...
 
 
+def _prepare_batch_query_array(
+    query_embs: np.ndarray | Sequence[np.ndarray] | Sequence[Sequence[float]],
+    dim: int,
+    *,
+    registry: ErrorRegistry | None = None,
+) -> np.ndarray:
+    """Validate and convert batch query embeddings to contiguous float32 (Q, dim)."""
+    raw = np.asarray(query_embs)
+    if raw.dtype == np.bool_:
+        raise AppError("CV_MTMC_001", "query_embs must not be boolean", registry=registry)
+    arr = np.ascontiguousarray(raw, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != dim:
+        raise AppError(
+            "CV_MTMC_001",
+            f"Expected query_embs of shape (Q, {dim}), got {arr.shape}",
+            registry=registry,
+        )
+    return arr
+
+
+def _normalize_batch_part_vis(
+    n_q: int,
+    part_vis_q: tuple[float, float] | Sequence[tuple[float, float]],
+    *,
+    registry: ErrorRegistry | None = None,
+) -> list[tuple[float, float]]:
+    """Expand scalar or sequence part_vis_q into per-query tuples."""
+    if (
+        isinstance(part_vis_q, Sequence)
+        and len(part_vis_q) > 0
+        and isinstance(part_vis_q[0], (tuple, list))
+    ):
+        pv_list = [(float(p[0]), float(p[1])) for p in part_vis_q]  # type: ignore[index]
+    else:
+        p0 = (float(part_vis_q[0]), float(part_vis_q[1]))  # type: ignore[arg-type]
+        pv_list = [p0] * n_q
+    if len(pv_list) != n_q:
+        raise AppError(
+            "CV_MTMC_001",
+            f"Expected {n_q} part_vis entries, got {len(pv_list)}",
+            registry=registry,
+        )
+    return pv_list
+
+
 def validate_and_normalize_embedding(
     emb: np.ndarray | Sequence[float],
     dim: int,
@@ -351,6 +396,51 @@ class PythonVectorGallery:
         hits.sort(key=lambda h: (-h.sim, h.uid))
         return hits[:top_k]
 
+    def search_batch(
+        self,
+        query_embs: np.ndarray | Sequence[np.ndarray] | Sequence[Sequence[float]],
+        *,
+        top_k: int = 10,
+        class_label: str | None = None,
+        allowed_classes: Sequence[str] | None = None,
+        allowed_camera_ids: Sequence[str] | None = None,
+        exclude_camera_id: str | None = None,
+        exclude_uids: Sequence[str] | None = None,
+        min_t_ms: int | None = None,
+        max_t_ms: int | None = None,
+        min_sim: float = 0.0,
+        part_vis_q: tuple[float, float] | Sequence[tuple[float, float]] = (1.0, 1.0),
+    ) -> list[list[GalleryHit]]:
+        arr = np.asarray(query_embs, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != self._dim:
+            raise AppError(
+                "CV_MTMC_001",
+                f"Expected query_embs of shape (Q, {self._dim}), got {arr.shape}",
+                registry=self._registry,
+            )
+        n_q = int(arr.shape[0])
+        if n_q == 0:
+            return []
+        pv_list = _normalize_batch_part_vis(n_q, part_vis_q, registry=self._registry)
+        if int(top_k) <= 0:
+            return [[] for _ in range(n_q)]
+        return [
+            self.search(
+                arr[i],
+                top_k=top_k,
+                class_label=class_label,
+                allowed_classes=allowed_classes,
+                allowed_camera_ids=allowed_camera_ids,
+                exclude_camera_id=exclude_camera_id,
+                exclude_uids=exclude_uids,
+                min_t_ms=min_t_ms,
+                max_t_ms=max_t_ms,
+                min_sim=min_sim,
+                part_vis_q=pv_list[i],
+            )
+            for i in range(n_q)
+        ]
+
     def rebind_global_id(self, old_global_id: str, new_global_id: str) -> int:
         changed = 0
         for entry in self._entries.values():
@@ -543,6 +633,7 @@ class VectorGallery:
         max_t_ms: int | None = None,
         min_sim: float = 0.0,
         part_vis_q: tuple[float, float] = (1.0, 1.0),
+        approximate: bool = False,
     ) -> list[GalleryHit]:
         if self._backend_name == "python":
             return list(
@@ -562,6 +653,9 @@ class VectorGallery:
             )
         try:
             q_vec = self._to_rust_vec(query_emb)
+            if int(top_k) <= 0:
+                validate_and_normalize_embedding(q_vec, self._dim, name="query_emb")
+                return []
             rows = self._impl.search(
                 q_vec,
                 int(top_k),
@@ -574,6 +668,7 @@ class VectorGallery:
                 float(min_sim),
                 (float(part_vis_q[0]), float(part_vis_q[1])),
                 list(allowed_camera_ids) if allowed_camera_ids is not None else None,
+                bool(approximate),
             )
         except (ValueError, TypeError) as exc:
             raise AppError("CV_MTMC_001", str(exc), registry=self._registry) from exc
@@ -590,6 +685,80 @@ class VectorGallery:
                 part_vis=(float(r[8][0]), float(r[8][1])),
             )
             for r in rows
+        ]
+
+    def search_batch(
+        self,
+        query_embs: np.ndarray | Sequence[np.ndarray] | Sequence[Sequence[float]],
+        *,
+        top_k: int = 10,
+        class_label: str | None = None,
+        allowed_classes: Sequence[str] | None = None,
+        allowed_camera_ids: Sequence[str] | None = None,
+        exclude_camera_id: str | None = None,
+        exclude_uids: Sequence[str] | None = None,
+        min_t_ms: int | None = None,
+        max_t_ms: int | None = None,
+        min_sim: float = 0.0,
+        part_vis_q: tuple[float, float] | Sequence[tuple[float, float]] = (1.0, 1.0),
+        approximate: bool = False,
+    ) -> list[list[GalleryHit]]:
+        if self._backend_name == "python":
+            return list(
+                self._impl.search_batch(
+                    query_embs,
+                    top_k=top_k,
+                    class_label=class_label,
+                    allowed_classes=allowed_classes,
+                    allowed_camera_ids=allowed_camera_ids,
+                    exclude_camera_id=exclude_camera_id,
+                    exclude_uids=exclude_uids,
+                    min_t_ms=min_t_ms,
+                    max_t_ms=max_t_ms,
+                    min_sim=min_sim,
+                    part_vis_q=part_vis_q,
+                )
+            )
+        arr = _prepare_batch_query_array(query_embs, self._dim, registry=self._registry)
+        n_q = int(arr.shape[0])
+        if n_q == 0:
+            return []
+        pv_list = _normalize_batch_part_vis(n_q, part_vis_q, registry=self._registry)
+        if int(top_k) <= 0:
+            return [[] for _ in range(n_q)]
+        try:
+            batches = self._impl.search_batch(
+                arr,
+                int(top_k),
+                class_label,
+                list(allowed_classes) if allowed_classes is not None else None,
+                exclude_camera_id,
+                list(exclude_uids) if exclude_uids is not None else None,
+                min_t_ms,
+                max_t_ms,
+                float(min_sim),
+                pv_list,
+                list(allowed_camera_ids) if allowed_camera_ids is not None else None,
+                bool(approximate),
+            )
+        except (ValueError, TypeError) as exc:
+            raise AppError("CV_MTMC_001", str(exc), registry=self._registry) from exc
+        return [
+            [
+                GalleryHit(
+                    uid=str(r[0]),
+                    global_id=str(r[1]),
+                    camera_id=str(r[2]),
+                    class_label=str(r[3]),
+                    t_start_ms=int(r[4]),
+                    t_end_ms=int(r[5]),
+                    exact_key=r[6],
+                    sim=float(r[7]),
+                    part_vis=(float(r[8][0]), float(r[8][1])),
+                )
+                for r in rows
+            ]
+            for rows in batches
         ]
 
     def rebind_global_id(self, old_global_id: str, new_global_id: str) -> int:

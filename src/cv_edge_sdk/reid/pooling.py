@@ -133,8 +133,12 @@ class WeightedQualityPooler:
             if weights.shape[0] != embs.shape[0]:
                 raise ValueError("qualities length must match embeddings rows")
             weights = np.maximum(1e-6, weights)
-            norm_embs = np.array([_l2_normalize(row) for row in embs], dtype=np.float64)
-            pooled = np.sum(norm_embs * weights[:, None], axis=0)
+            embs_f32 = np.ascontiguousarray(embs, dtype=np.float32)
+            norms = np.linalg.norm(embs_f32, axis=1, keepdims=True)
+            valid = (norms > 1e-12) & np.isfinite(norms)
+            safe_norms = np.where(valid, norms, 1.0)
+            norm_embs = np.where(valid, embs_f32 / safe_norms, 0.0).astype(np.float64, copy=False)
+            pooled = weights @ norm_embs
             return _l2_normalize(pooled.astype(np.float32))
 
         if mode not in ("softmax", "quality_weighted", "uniform_mean"):

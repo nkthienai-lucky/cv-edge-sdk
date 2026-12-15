@@ -740,6 +740,9 @@ impl PyRustVectorGallery {
         exact_key: Option<String>,
     ) -> PyResult<()> {
         let emb_vec = parse_float_vec(emb, "CV_MTMC_001: emb")?;
+        if !part_vis.0.is_finite() || !part_vis.1.is_finite() {
+            return Err(PyValueError::new_err("CV_MTMC_001: part_vis must be finite"));
+        }
         let alt_vec = match alt_emb {
             Some(a) if !a.is_none() => Some(parse_float_vec(a, "CV_MTMC_001: alt_emb")?),
             _ => None,
@@ -794,7 +797,7 @@ impl PyRustVectorGallery {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (query_emb, top_k=10, class_label=None, allowed_classes=None, exclude_camera_id=None, exclude_uids=None, min_t_ms=None, max_t_ms=None, min_sim=0.0, part_vis_q=(1.0, 1.0), allowed_camera_ids=None))]
+    #[pyo3(signature = (query_emb, top_k=10, class_label=None, allowed_classes=None, exclude_camera_id=None, exclude_uids=None, min_t_ms=None, max_t_ms=None, min_sim=0.0, part_vis_q=(1.0, 1.0), allowed_camera_ids=None, approximate=false))]
     fn search(
         &self,
         py: Python<'_>,
@@ -809,8 +812,14 @@ impl PyRustVectorGallery {
         min_sim: f64,
         part_vis_q: (f64, f64),
         allowed_camera_ids: Option<Vec<String>>,
+        approximate: bool,
     ) -> PyResult<Vec<SearchHitTuple>> {
         let q_vec = parse_float_vec(query_emb, "CV_MTMC_001: query_emb")?;
+        if !part_vis_q.0.is_finite() || !part_vis_q.1.is_finite() {
+            return Err(PyValueError::new_err(
+                "CV_MTMC_001: part_vis_q must be finite",
+            ));
+        }
         let hits = py
             .detach(|| {
                 let gallery = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -826,6 +835,7 @@ impl PyRustVectorGallery {
                     min_sim,
                     part_vis_q,
                     allowed_camera_ids.as_deref(),
+                    approximate,
                 )
             })
             .map_err(PyValueError::new_err)?;
@@ -843,6 +853,94 @@ impl PyRustVectorGallery {
                     h.sim,
                     h.part_vis,
                 )
+            })
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (query_embs, top_k=10, class_label=None, allowed_classes=None, exclude_camera_id=None, exclude_uids=None, min_t_ms=None, max_t_ms=None, min_sim=0.0, part_vis_qs=None, allowed_camera_ids=None, approximate=false))]
+    fn search_batch(
+        &self,
+        py: Python<'_>,
+        query_embs: PyReadonlyArray2<'_, f32>,
+        top_k: usize,
+        class_label: Option<&str>,
+        allowed_classes: Option<Vec<String>>,
+        exclude_camera_id: Option<&str>,
+        exclude_uids: Option<Vec<String>>,
+        min_t_ms: Option<i64>,
+        max_t_ms: Option<i64>,
+        min_sim: f64,
+        part_vis_qs: Option<Vec<(f64, f64)>>,
+        allowed_camera_ids: Option<Vec<String>>,
+        approximate: bool,
+    ) -> PyResult<Vec<Vec<SearchHitTuple>>> {
+        let shape = query_embs.shape();
+        if shape.len() != 2 {
+            return Err(PyValueError::new_err(
+                "CV_MTMC_001: query_embs must be 2D float32 array",
+            ));
+        }
+        if !query_embs.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "CV_MTMC_001: query_embs must be C-contiguous",
+            ));
+        }
+        let n_queries = shape[0];
+        let flat = query_embs.as_slice().map_err(|e| {
+            PyValueError::new_err(format!("CV_MTMC_001: query_embs slice error: {e}"))
+        })?;
+        let pv_vec = match part_vis_qs {
+            Some(v) => {
+                for &(p0, p1) in &v {
+                    if !p0.is_finite() || !p1.is_finite() {
+                        return Err(PyValueError::new_err(
+                            "CV_MTMC_001: part_vis_qs must be finite",
+                        ));
+                    }
+                }
+                v
+            }
+            None => vec![(1.0, 1.0); n_queries],
+        };
+        let batches = py
+            .detach(|| {
+                let gallery = self.inner.read().unwrap_or_else(|e| e.into_inner());
+                gallery.search_batch_flat(
+                    flat,
+                    n_queries,
+                    top_k,
+                    class_label,
+                    allowed_classes.as_deref(),
+                    exclude_camera_id,
+                    exclude_uids.as_deref(),
+                    min_t_ms,
+                    max_t_ms,
+                    min_sim,
+                    &pv_vec,
+                    allowed_camera_ids.as_deref(),
+                    approximate,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+        Ok(batches
+            .into_iter()
+            .map(|hits| {
+                hits.into_iter()
+                    .map(|h| {
+                        (
+                            h.uid,
+                            h.global_id,
+                            h.camera_id,
+                            h.class_label,
+                            h.t_start_ms,
+                            h.t_end_ms,
+                            h.exact_key,
+                            h.sim,
+                            h.part_vis,
+                        )
+                    })
+                    .collect()
             })
             .collect())
     }

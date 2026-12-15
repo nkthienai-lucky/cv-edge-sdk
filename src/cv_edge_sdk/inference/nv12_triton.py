@@ -442,6 +442,126 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             tl.store(dst_ptr + dst_uv_off, u_u8, mask=uv_mask)
             tl.store(dst_ptr + dst_uv_off + 1, v_u8, mask=uv_mask)
 
+        @triton.jit  # type: ignore[untyped-decorator]
+        def _nv12_roi_crop_norm_kernel(  # type: ignore[no-untyped-def]
+            ptrs_ptr,
+            meta_i32_ptr,
+            rois_ptr,
+            frame_idx_ptr,
+            n_frames,
+            dst_w,
+            inv_dst_w,
+            inv_dst_h,
+            dst_hw,
+            scale,
+            mean_r,
+            mean_g,
+            mean_b,
+            inv_std_r,
+            inv_std_g,
+            inv_std_b,
+            out_ptr,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            m_idx = tl.program_id(1)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < dst_hw
+
+            src_idx = tl.load(frame_idx_ptr + m_idx)
+            valid_frame = (src_idx >= 0) & (src_idx < n_frames)
+            safe_idx = tl.minimum(tl.maximum(src_idx, 0), n_frames - 1)
+            op_mask = mask & valid_frame
+            src_base = tl.load(ptrs_ptr + safe_idx).to(tl.pointer_type(tl.uint8))
+            meta_off = safe_idx * 3
+            src_h = tl.load(meta_i32_ptr + meta_off)
+            src_w = tl.load(meta_i32_ptr + meta_off + 1)
+            src_stride = tl.load(meta_i32_ptr + meta_off + 2)
+
+            roi_off = m_idx * 4
+            rx1 = tl.load(rois_ptr + roi_off)
+            ry1 = tl.load(rois_ptr + roi_off + 1)
+            rx2 = tl.load(rois_ptr + roi_off + 2)
+            ry2 = tl.load(rois_ptr + roi_off + 3)
+
+            roi_w = tl.maximum(rx2 - rx1, 1e-3)
+            roi_h = tl.maximum(ry2 - ry1, 1e-3)
+            inv_sx = roi_w * inv_dst_w
+            inv_sy = roi_h * inv_dst_h
+
+            dy = offs // dst_w
+            dx = offs - dy * dst_w
+            sx = rx1 + (dx.to(tl.float32) + 0.5) * inv_sx - 0.5
+            sy = ry1 + (dy.to(tl.float32) + 0.5) * inv_sy - 0.5
+            sx = tl.minimum(tl.maximum(sx, 0.0), (src_w - 1).to(tl.float32))
+            sy = tl.minimum(tl.maximum(sy, 0.0), (src_h - 1).to(tl.float32))
+
+            x0 = sx.to(tl.int32)
+            y0 = sy.to(tl.int32)
+            x1 = tl.minimum(x0 + 1, src_w - 1)
+            y1 = tl.minimum(y0 + 1, src_h - 1)
+            wx = sx - x0.to(tl.float32)
+            wy = sy - y0.to(tl.float32)
+
+            y00 = tl.load(src_base + y0 * src_stride + x0, mask=op_mask, other=0).to(tl.float32)
+            y01 = tl.load(src_base + y0 * src_stride + x1, mask=op_mask, other=0).to(tl.float32)
+            y10 = tl.load(src_base + y1 * src_stride + x0, mask=op_mask, other=0).to(tl.float32)
+            y11 = tl.load(src_base + y1 * src_stride + x1, mask=op_mask, other=0).to(tl.float32)
+            y_val = (1.0 - wy) * ((1.0 - wx) * y00 + wx * y01) + wy * ((1.0 - wx) * y10 + wx * y11)
+
+            half_w = src_w >> 1
+            half_h = src_h >> 1
+            uvx = tl.minimum(tl.maximum((sx + 0.5) * 0.5 - 0.5, 0.0), (half_w - 1).to(tl.float32))
+            uvy = tl.minimum(tl.maximum((sy + 0.5) * 0.5 - 0.5, 0.0), (half_h - 1).to(tl.float32))
+            ux0 = uvx.to(tl.int32)
+            uy0 = uvy.to(tl.int32)
+            ux1 = tl.minimum(ux0 + 1, half_w - 1)
+            uy1 = tl.minimum(uy0 + 1, half_h - 1)
+            uwx = uvx - ux0.to(tl.float32)
+            uwy = uvy - uy0.to(tl.float32)
+
+            uv_base = src_h * src_stride
+            off00 = uv_base + uy0 * src_stride + (ux0 << 1)
+            off01 = uv_base + uy0 * src_stride + (ux1 << 1)
+            off10 = uv_base + uy1 * src_stride + (ux0 << 1)
+            off11 = uv_base + uy1 * src_stride + (ux1 << 1)
+
+            u00 = tl.load(src_base + off00, mask=op_mask, other=128).to(tl.float32)
+            u01 = tl.load(src_base + off01, mask=op_mask, other=128).to(tl.float32)
+            u10 = tl.load(src_base + off10, mask=op_mask, other=128).to(tl.float32)
+            u11 = tl.load(src_base + off11, mask=op_mask, other=128).to(tl.float32)
+            u_val = (1.0 - uwy) * ((1.0 - uwx) * u00 + uwx * u01) + uwy * (
+                (1.0 - uwx) * u10 + uwx * u11
+            )
+
+            v00 = tl.load(src_base + off00 + 1, mask=op_mask, other=128).to(tl.float32)
+            v01 = tl.load(src_base + off01 + 1, mask=op_mask, other=128).to(tl.float32)
+            v10 = tl.load(src_base + off10 + 1, mask=op_mask, other=128).to(tl.float32)
+            v11 = tl.load(src_base + off11 + 1, mask=op_mask, other=128).to(tl.float32)
+            v_val = (1.0 - uwy) * ((1.0 - uwx) * v00 + uwx * v01) + uwy * (
+                (1.0 - uwx) * v10 + uwx * v11
+            )
+
+            yf = y_val - 16.0
+            uf = u_val - 128.0
+            vf = v_val - 128.0
+            r = (
+                tl.minimum(tl.maximum(1.164383 * yf + 1.596027 * vf, 0.0), 255.0) * scale - mean_r
+            ) * inv_std_r
+            g = (
+                tl.minimum(tl.maximum(1.164383 * yf - 0.391762 * uf - 0.812968 * vf, 0.0), 255.0)
+                * scale
+                - mean_g
+            ) * inv_std_g
+            b = (
+                tl.minimum(tl.maximum(1.164383 * yf + 2.017232 * uf, 0.0), 255.0) * scale - mean_b
+            ) * inv_std_b
+
+            base_out = out_ptr + m_idx * (3 * dst_hw)
+            tl.store(base_out + offs, r, mask=op_mask)
+            tl.store(base_out + dst_hw + offs, g, mask=op_mask)
+            tl.store(base_out + 2 * dst_hw + offs, b, mask=op_mask)
+
         _TRITON_KERNELS = (
             _nv12_to_rgb_chw_kernel,
             _nv12_batch_to_rgb_chw_kernel,
@@ -449,6 +569,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             _nv12_batch_letterbox_chw_hetero_kernel,
             _nv12_batch_letterbox_chw_stacked_kernel,
             _nv12_resize_kernel,
+            _nv12_roi_crop_norm_kernel,
             triton,
         )
     except Exception:
@@ -842,3 +963,156 @@ def nv12_resize_gpu(
     uv_u8 = uv_res.squeeze(0).permute(1, 2, 0).clamp(0.0, 255.0).round().to(torch.uint8)
     dst_nv12[dst_h:, :].copy_(uv_u8.reshape(dst_h // 2, dst_w))
     return dst_nv12
+
+
+def nv12_roi_crop_norm_gpu(
+    nv12_frames: Any,
+    rois_xyxy: Any,
+    frame_indices: Any,
+    dst_h: int,
+    dst_w: int,
+    *,
+    out: Any | None = None,
+    scale: float = 1.0,
+    mean: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    std: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    dtype: Any | None = None,
+) -> Any:
+    """Extract and normalize ``M`` CHW RGB crops from raw NV12 frames without full RGB decode."""
+    import torch
+
+    target_h = int(dst_h)
+    target_w = int(dst_w)
+    if target_h <= 0 or target_w <= 0:
+        raise ValueError(f"Invalid target crop dimensions: {(target_h, target_w)}")
+    if any(float(s) <= 0.0 for s in std):
+        raise ValueError(f"std values must be positive, got {std}")
+
+    is_stacked = hasattr(nv12_frames, "ndim") and int(nv12_frames.ndim) == 3
+    frames_list = (
+        [nv12_frames[i] for i in range(int(nv12_frames.shape[0]))]
+        if is_stacked
+        else list(nv12_frames)
+    )
+    rois_t = (
+        rois_xyxy
+        if hasattr(rois_xyxy, "is_cuda")
+        else torch.as_tensor(rois_xyxy, dtype=torch.float32)
+    )
+    fidx_t = (
+        frame_indices
+        if hasattr(frame_indices, "is_cuda")
+        else torch.as_tensor(frame_indices, dtype=torch.int32)
+    )
+    if rois_t.ndim != 2 or int(rois_t.shape[1]) != 4:
+        raise ValueError(f"rois_xyxy must have shape (M, 4), got {tuple(rois_t.shape)}")
+    m = int(rois_t.shape[0])
+    if fidx_t.ndim != 1 or int(fidx_t.shape[0]) != m:
+        raise ValueError(f"frame_indices must have shape ({m},), got {tuple(fidx_t.shape)}")
+    if m > 0 and not frames_list:
+        raise ValueError("nv12_frames cannot be empty when ROIs are provided")
+
+    default_device = (
+        out.device
+        if out is not None
+        else (
+            getattr(frames_list[0], "device", "cpu")
+            if frames_list
+            else getattr(rois_t, "device", "cpu")
+        )
+    )
+    target_dtype = dtype or (out.dtype if out is not None else torch.float32)
+    if out is not None and tuple(out.shape) != (m, 3, target_h, target_w):
+        raise ValueError(
+            f"Expected out buffer shape {(m, 3, target_h, target_w)}, got {tuple(out.shape)}"
+        )
+    if out is None:
+        out = torch.empty((m, 3, target_h, target_w), dtype=target_dtype, device=default_device)
+    if m == 0:
+        return out
+
+    hw_list = [_validate_nv12_dims(fr) for fr in frames_list]
+    n_frames = len(frames_list)
+    fidx_cpu_or_i32 = fidx_t.to(dtype=torch.int32)
+    if not getattr(fidx_cpu_or_i32, "is_cuda", False) and (
+        int(fidx_cpu_or_i32.min().item()) < 0 or int(fidx_cpu_or_i32.max().item()) >= n_frames
+    ):
+        raise ValueError(f"frame_indices out of bounds for {n_frames} frames")
+
+    inv_std = (1.0 / float(std[0]), 1.0 / float(std[1]), 1.0 / float(std[2]))
+    tk = _get_nv12_triton_kernels() if getattr(out, "is_cuda", False) else None
+    if tk is not None:
+        srcs: list[Any] = []
+        meta_i32_host: list[int] = []
+        for (src_h, src_w), fr in zip(hw_list, frames_list, strict=True):
+            if not getattr(fr, "is_cuda", False) or fr.device != out.device:
+                fr_dev = getattr(fr, "device", "unknown")
+                raise ValueError(
+                    f"Expected all NV12 tensors on CUDA device {out.device}, got {fr_dev}"
+                )
+            src_c = fr if fr.is_contiguous() else fr.contiguous()
+            srcs.append(src_c)
+            meta_i32_host.extend([src_h, src_w, int(src_c.stride(0))])
+
+        ptrs_t = torch.tensor(
+            [int(fr.data_ptr()) for fr in srcs], dtype=torch.int64, device=out.device
+        )
+        meta_i32_t = torch.tensor(meta_i32_host, dtype=torch.int32, device=out.device)
+        rois_dev = rois_t.to(device=out.device, dtype=torch.float32).contiguous()
+        fidx_dev = fidx_cpu_or_i32.to(device=out.device).contiguous()
+        dst_hw = target_h * target_w
+        block = 512
+        triton = tk[-1]
+        grid = (triton.cdiv(dst_hw, block), m)
+        tk[6][grid](
+            ptrs_t,
+            meta_i32_t,
+            rois_dev,
+            fidx_dev,
+            n_frames,
+            target_w,
+            1.0 / float(target_w),
+            1.0 / float(target_h),
+            dst_hw,
+            float(scale),
+            float(mean[0]),
+            float(mean[1]),
+            float(mean[2]),
+            inv_std[0],
+            inv_std[1],
+            inv_std[2],
+            out,
+            BLOCK_SIZE=block,
+        )
+        return out
+
+    # Pure-PyTorch fallback (CPU or Triton unavailable)
+    import torch.nn.functional as f_mod
+
+    mean_t = torch.tensor(mean, dtype=torch.float32, device=out.device).view(3, 1, 1)
+    inv_std_t = torch.tensor(inv_std, dtype=torch.float32, device=out.device).view(3, 1, 1)
+    rgb_cache: dict[int, Any] = {}
+    rois_list = rois_t.detach().cpu().tolist()
+    fidx_list = [int(x) for x in fidx_cpu_or_i32.detach().cpu().tolist()]
+    for m_i, (src_i, (rx1, ry1, rx2, ry2)) in enumerate(zip(fidx_list, rois_list, strict=True)):
+        if src_i < 0 or src_i >= n_frames:
+            raise ValueError(f"frame_indices[{m_i}]={src_i} out of bounds for {n_frames} frames")
+        src_h, src_w = hw_list[src_i]
+        rgb = rgb_cache.get(src_i)
+        if rgb is None:
+            rgb = torch.empty((3, src_h, src_w), dtype=torch.float32, device=out.device)
+            _nv12_to_rgb_torch(
+                frames_list[src_i].to(device=out.device), scale=1.0, out=rgb, torch_mod=torch
+            )
+            rgb_cache[src_i] = rgb
+        x1 = max(0, min(src_w - 1, int(round(min(rx1, rx2)))))
+        y1 = max(0, min(src_h - 1, int(round(min(ry1, ry2)))))
+        x2 = max(x1 + 1, min(src_w, int(round(max(rx1, rx2)))))
+        y2 = max(y1 + 1, min(src_h, int(round(max(ry1, ry2)))))
+        crop = rgb[:, y1:y2, x1:x2].unsqueeze(0)
+        resized = f_mod.interpolate(
+            crop, size=(target_h, target_w), mode="bilinear", align_corners=False
+        ).squeeze(0)
+        normed = (resized * float(scale) - mean_t) * inv_std_t
+        out[m_i].copy_(normed.to(dtype=out.dtype))
+    return out

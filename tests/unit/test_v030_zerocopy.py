@@ -17,7 +17,7 @@ from cv_edge_sdk.reid.gpu_zero_copy import extract_reid_batch_gpu
 def test_v030_exports_and_empty_fast_path() -> None:
     import cv_edge_sdk
 
-    assert cv_edge_sdk.__version__ == "0.3.0"
+    assert tuple(int(p) for p in cv_edge_sdk.__version__.split(".")) >= (0, 3, 0)
     assert (
         extract_reid_batch_gpu(
             {},
