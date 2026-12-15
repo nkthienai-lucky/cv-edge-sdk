@@ -7,6 +7,7 @@ from cv_edge_sdk.reid.gallery import (
     VectorGalleryProtocol,
     validate_and_normalize_embedding,
 )
+from cv_edge_sdk.reid.gpu_zero_copy import extract_reid_batch_gpu
 from cv_edge_sdk.reid.pooling import (
     TrackletPrototype,
     WeightedQualityPooler,
@@ -49,6 +50,7 @@ __all__ = [
     "ZoneTransitionEdge",
     "compute_crop_sharpness",
     "compute_pairwise_max_iou",
+    "extract_reid_batch_gpu",
     "part_aware_cosine_sim",
     "point_in_polygon",
     "validate_and_normalize_embedding",

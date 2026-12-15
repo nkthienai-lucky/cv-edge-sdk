@@ -9,6 +9,11 @@ from cv_edge_sdk.inference.multi_tensor import (
     create_multi_tensor_runner,
     verify_sidecar_sha256,
 )
+from cv_edge_sdk.inference.nv12_triton import (
+    is_triton_nv12_available,
+    nv12_batch_to_rgb_scaled,
+    nv12_to_rgb_chw,
+)
 from cv_edge_sdk.inference.onnx import OnnxTensorRunner
 from cv_edge_sdk.inference.openvino import OpenVinoTensorRunner
 from cv_edge_sdk.inference.runner import (
@@ -38,7 +43,10 @@ __all__ = [
     "count_onnx_params",
     "create_multi_tensor_runner",
     "create_tensor_runner",
+    "is_triton_nv12_available",
     "normalize_tensor_shape",
+    "nv12_batch_to_rgb_scaled",
+    "nv12_to_rgb_chw",
     "read_sidecar_meta",
     "sha256_file",
     "sidecar_meta_path",

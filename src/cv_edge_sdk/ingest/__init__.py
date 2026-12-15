@@ -6,6 +6,10 @@ from cv_edge_sdk.ingest.motion_gate import (
     MotionGateConfig,
     MotionGateDecision,
 )
+from cv_edge_sdk.ingest.nvdec_zero_copy import (
+    ZeroCopyNvdecMultiSource,
+    is_zero_copy_nvdec_available,
+)
 from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource
 from cv_edge_sdk.ingest.protocol import (
     VideoFrame,
@@ -21,5 +25,7 @@ __all__ = [
     "OpenCvVideoSource",
     "VideoFrame",
     "VideoSourceProtocol",
+    "ZeroCopyNvdecMultiSource",
+    "is_zero_copy_nvdec_available",
     "probe_video_stream",
 ]
