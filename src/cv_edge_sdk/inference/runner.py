@@ -60,6 +60,9 @@ def normalize_tensor_shape(dims: Sequence[Any]) -> tuple[int | None, ...]:
             out.append(None)
         elif isinstance(dim, int):
             out.append(dim if dim > 0 else None)
+        elif getattr(dim, "is_static", False) and hasattr(dim, "get_length"):
+            val = int(dim.get_length())
+            out.append(val if val > 0 else None)
         else:
             try:
                 val = int(dim)

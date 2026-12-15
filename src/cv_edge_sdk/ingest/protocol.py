@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -91,3 +92,20 @@ def probe_video_stream(
         return width, height, fps
     finally:
         cap.release()
+
+
+def probe_video_stream_batch(
+    source_uris: Sequence[str | Path],
+    *,
+    max_workers: int = 8,
+    registry: ErrorRegistry | None = None,
+) -> list[tuple[int, int, float]]:
+    """Concurrently probe ``(width, height, fps)`` for multiple stream URIs."""
+    uris = list(source_uris)
+    if not uris:
+        return []
+    workers = min(max(1, int(max_workers)), len(uris))
+    if workers == 1:
+        return [probe_video_stream(u, registry=registry) for u in uris]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda u: probe_video_stream(u, registry=registry), uris))
