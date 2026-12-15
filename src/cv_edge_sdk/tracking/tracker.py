@@ -33,6 +33,13 @@ from cv_edge_sdk.tracking.types import (
     validate_detections,
 )
 
+try:
+    from cv_edge_sdk_rs import RustMultiCamEngine as _RustMultiCamEngine
+except ImportError:  # pragma: no cover - optional compiled Rust extension
+    _RustMultiCamEngine = None
+
+RustMultiCamEngine: Any = _RustMultiCamEngine
+
 
 class UnifiedTrackerConfig(BaseModel):
     """Unified single-camera tracker config supporting P1 CMC and P2 Perspective profiles."""
@@ -58,6 +65,7 @@ class UnifiedTrackerConfig(BaseModel):
     min_biou_s2: float = Field(default=0.15, ge=0.0, le=1.0)
     min_biou_s3: float = Field(default=0.10, ge=0.0, le=1.0)
     occlusion_iou_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    compute_occlusion: bool = True
 
     kalman: KalmanConfig = Field(default_factory=KalmanConfig)
 
@@ -82,6 +90,7 @@ class UnifiedTrackerConfig(BaseModel):
     lost_pos_vel_damping_min_tsu: int | None = Field(default=None, ge=0)
     enable_oru: bool = False
     oru_mode: Literal["single_half_conf", "obs_anchor_interp"] = "single_half_conf"
+    oru_require_lost: bool = False
     direction_gate_enabled: bool = False
     direction_mode: Literal["kf_center", "obs_anchor"] = "kf_center"
     min_direction_speed_px: float = Field(default=2.0, ge=0.0)
@@ -599,8 +608,14 @@ class PythonUnifiedTracker:
         )
 
         # ORU: smooth coasted gap before measurement update
+        was_lost = trk.time_since_update > 1
         gap = frame_idx - trk.last_obs_frame
-        if cfg.enable_oru and cfg.oru_mode == "obs_anchor_interp" and gap >= 2:
+        if (
+            cfg.enable_oru
+            and cfg.oru_mode == "obs_anchor_interp"
+            and gap >= 2
+            and (not cfg.oru_require_lost or was_lost)
+        ):
             ox1, oy1, ox2, oy2 = trk.last_obs_xyxy
             dx1, dy1, dx2, dy2 = det.xyxy
             x0, y0 = 0.5 * (ox1 + ox2), 0.5 * (oy1 + oy2)
@@ -629,7 +644,7 @@ class PythonUnifiedTracker:
             st_oru = predict_kalman(st_oru, cfg.kalman, is_lost=False)
             trk.state = update_kalman(st_oru, det.xyxy, conf_val, cfg.kalman)
         else:
-            if cfg.enable_oru and trk.time_since_update > 1 and gap > 1:
+            if cfg.enable_oru and was_lost and gap > 1:
                 ox1, oy1, ox2, oy2 = trk.last_obs_xyxy
                 dx1, dy1, dx2, dy2 = det.xyxy
                 alpha = float(gap - 1) / float(gap)
@@ -817,22 +832,25 @@ class PythonUnifiedTracker:
             _clip_xyxy(t.xyxy, frame_wh, min_size=min_sz) if cfg.clip_to_frame else t.xyxy
             for t in active_confirmed
         ]
-        iou_mat = compute_iou_matrix(clipped_boxes, clipped_boxes)
+        iou_mat = (
+            compute_iou_matrix(clipped_boxes, clipped_boxes) if cfg.compute_occlusion else None
+        )
 
         outputs: list[TrackOutput] = []
         for idx, trk in enumerate(active_confirmed):
             box = clipped_boxes[idx]
             occluded = False
-            for j in range(len(active_confirmed)):
-                if j != idx:
-                    val = float(iou_mat[idx, j])
-                    if (
-                        val > cfg.occlusion_iou_threshold
-                        if cfg.occlusion_strict_gt
-                        else val >= cfg.occlusion_iou_threshold
-                    ):
-                        occluded = True
-                        break
+            if iou_mat is not None:
+                for j in range(len(active_confirmed)):
+                    if j != idx:
+                        val = float(iou_mat[idx, j])
+                        if (
+                            val > cfg.occlusion_iou_threshold
+                            if cfg.occlusion_strict_gt
+                            else val >= cfg.occlusion_iou_threshold
+                        ):
+                            occluded = True
+                            break
             foot_xy = (0.5 * (box[0] + box[2]), box[3])
             outputs.append(
                 TrackOutput(

@@ -338,3 +338,107 @@ def test_rust_gallery_zero_copy_avx2_and_topk_parity() -> None:
         for fut in futs:
             fut.result()
     assert len(rs_gal) == 310
+
+
+def test_rust_multicam_engine_batch_packed_analytics_and_reset() -> None:
+    from cv_edge_sdk.tracking.tracker import RustMultiCamEngine
+
+    if RustMultiCamEngine is None:
+        pytest.skip("cv_edge_sdk_rs extension not compiled with RustMultiCamEngine")
+
+    cam_specs = []
+    for c in range(2):
+        cam_specs.append(
+            {
+                "frame_wh": (1000, 1000),
+                "detect_phase": c % 2,
+                "tracker_config": {
+                    "min_consecutive_frames": 1,
+                    "instant_confirm_conf": 0.5,
+                    "compute_occlusion": False,
+                    "oru_require_lost": True,
+                },
+                "analytics_config": {
+                    "camera_id": f"cam_{c}",
+                    "reference_width": 1000.0,
+                    "reference_height": 1000.0,
+                    "homography_matrix": [0.1, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0],
+                    "default_speed_limit_kmh": 50.0,
+                    "track_stale_sec": 2.0,
+                    "counting_lines": [
+                        {
+                            "line_id": "line0",
+                            "p1_norm": (0.0, 0.2),
+                            "p2_norm": (1.0, 0.2),
+                            "in_label": "in",
+                            "out_label": "out",
+                            "countable_classes": [0, 1],
+                            "cooldown_sec": 2.0,
+                            "min_step_px": 1.0,
+                        }
+                    ],
+                    "lane_zones": [
+                        {
+                            "zone_id": "lane0",
+                            "polygon_norm": [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+                            "allowed_classes": [1],
+                            "allowed_direction_world": (0.0, -1.0),
+                            "speed_limit_kmh": 40.0,
+                        }
+                    ],
+                    "violations": {
+                        "wrong_way_min_frames": 3,
+                        "overspeed_min_frames": 3,
+                        "wrong_lane_min_frames": 3,
+                        "wrong_lane_min_sec": 0.2,
+                    },
+                },
+            }
+        )
+
+    engine = RustMultiCamEngine(cam_specs)
+    total_flows = 0
+    seen_viols: set[str] = set()
+    for f in range(10):
+        y2 = 170.0 + f * 20.0
+        boxes = np.array(
+            [
+                [480.0, y2 - 40.0, 520.0, y2, 0.90],
+                [480.0, y2 - 40.0, 520.0, y2, 0.90],
+            ],
+            dtype=np.float32,
+        )
+        classes = np.array([0, 0], dtype=np.int64)
+        res = engine.step_batch_packed(
+            cam_indices=[0, 1],
+            frame_indices=[f, f],
+            ts_ms_list=[1000 + f * 100, 1000 + f * 100],
+            clip_times=[(1000 + f * 100) / 1000.0] * 2,
+            did_detect=[True, True],
+            det_slot_for_cam=[0, 1],
+            detect_stride=1,
+            analytics_on_detect_only=False,
+            need_reid=(f == 9),
+            build_overlay=True,
+            det_boxes=boxes,
+            det_classes=classes,
+            det_offsets=[0, 1, 2],
+        )
+        assert len(res) == 2
+        for n_trks, ov_rows, flows, viols, reid_trks in res:
+            assert n_trks == 1
+            assert len(ov_rows) == 1
+            total_flows += len(flows)
+            for v in viols:
+                seen_viols.add(v[1])
+            if f == 9:
+                assert reid_trks is not None and len(reid_trks) == 1
+            else:
+                assert reid_trks is None
+
+    assert total_flows == 2
+    assert {"WRONG_WAY", "WRONG_LANE", "OVERSPEED"}.issubset(seen_viols)
+    totals = engine.flow_totals(0)
+    assert totals["line0"]["in"][0] == 1
+    engine.reset()
+    assert engine.pop_all_closed_tracks() == []

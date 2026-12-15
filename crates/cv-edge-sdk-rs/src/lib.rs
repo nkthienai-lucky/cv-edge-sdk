@@ -4,6 +4,7 @@ pub mod cbiou;
 pub mod gallery;
 pub mod kalman;
 pub mod lsap;
+pub mod multicam;
 pub mod tracker;
 
 use std::collections::HashMap;
@@ -15,9 +16,10 @@ use pyo3::types::{PyBool, PyDict, PyList, PySequence};
 
 use gallery::RustVectorGallery;
 use kalman::KalmanConfig;
+use multicam::PyRustMultiCamEngine;
 use tracker::{DetectionInput, RustUnifiedTracker, TrackerConfig};
 
-type TrackOutputTuple = (
+pub(crate) type TrackOutputTuple = (
     i64,
     (f64, f64, f64, f64),
     f64,
@@ -28,7 +30,7 @@ type TrackOutputTuple = (
     (f64, f64),
     bool,
 );
-type ClosedTrackTuple = (i64, i64, i64, i64, usize);
+pub(crate) type ClosedTrackTuple = (i64, i64, i64, i64, usize);
 type GalleryHitTuple = (
     String,
     String,
@@ -54,25 +56,27 @@ type SearchHitTuple = (
     (f64, f64),
 );
 
-fn extract_strict_f64(obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<f64> {
+pub(crate) fn extract_strict_f64(obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<f64> {
     if obj.is_instance_of::<PyBool>() {
         return Err(PyValueError::new_err(format!("{ctx}: bool is not allowed")));
     }
     let val: f64 = obj.extract()?;
     if !val.is_finite() {
-        return Err(PyValueError::new_err(format!("{ctx}: value must be finite")));
+        return Err(PyValueError::new_err(format!(
+            "{ctx}: value must be finite"
+        )));
     }
     Ok(val)
 }
 
-fn extract_strict_i64(obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<i64> {
+pub(crate) fn extract_strict_i64(obj: &Bound<'_, PyAny>, ctx: &str) -> PyResult<i64> {
     if obj.is_instance_of::<PyBool>() {
         return Err(PyValueError::new_err(format!("{ctx}: bool is not allowed")));
     }
     obj.extract()
 }
 
-fn dict_get_f64(d: &Bound<'_, PyDict>, key: &str, default: f64) -> PyResult<f64> {
+pub(crate) fn dict_get_f64(d: &Bound<'_, PyDict>, key: &str, default: f64) -> PyResult<f64> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => extract_strict_f64(&v, key),
         _ => Ok(default),
@@ -91,7 +95,7 @@ fn dict_get_opt_f64(
     }
 }
 
-fn dict_get_usize(d: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
+pub(crate) fn dict_get_usize(d: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => {
             if v.is_instance_of::<PyBool>() {
@@ -120,7 +124,7 @@ fn dict_get_opt_usize(
     }
 }
 
-fn dict_get_bool(d: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<bool> {
+pub(crate) fn dict_get_bool(d: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<bool> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => v.extract(),
         _ => Ok(default),
@@ -155,7 +159,7 @@ fn parse_kalman_config(d: &Bound<'_, PyDict>) -> PyResult<KalmanConfig> {
     })
 }
 
-fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
+pub(crate) fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
     let def = TrackerConfig::default();
     let kalman = match d.get_item("kalman")? {
         Some(k) if !k.is_none() => parse_kalman_config(k.cast::<PyDict>()?)?,
@@ -250,6 +254,7 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
             "occlusion_iou_threshold",
             def.occlusion_iou_threshold,
         )?,
+        compute_occlusion: dict_get_bool(d, "compute_occlusion", def.compute_occlusion)?,
         kalman,
         allocate_id_on_confirm: dict_get_bool(
             d,
@@ -281,6 +286,7 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         lost_pos_vel_damping_min_tsu,
         enable_oru: dict_get_bool(d, "enable_oru", def.enable_oru)?,
         oru_obs_anchor_interp,
+        oru_require_lost: dict_get_bool(d, "oru_require_lost", def.oru_require_lost)?,
         direction_gate_enabled: dict_get_bool(
             d,
             "direction_gate_enabled",
@@ -295,11 +301,7 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         cos_thres: dict_get_f64(d, "cos_thres", def.cos_thres)?,
         half_expand,
         p2_per_class_deferred,
-        cross_class_matching: dict_get_bool(
-            d,
-            "cross_class_matching",
-            def.cross_class_matching,
-        )?,
+        cross_class_matching: dict_get_bool(d, "cross_class_matching", def.cross_class_matching)?,
         cross_class_min_biou: dict_get_f64(d, "cross_class_min_biou", def.cross_class_min_biou)?,
         class_compat_groups,
         size_ratio_max,
@@ -330,11 +332,7 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
             def.min_lost_buffer_frames,
         )?,
         per_class_order: dict_get_bool(d, "per_class_order", def.per_class_order)?,
-        clip_predicted_boxes: dict_get_bool(
-            d,
-            "clip_predicted_boxes",
-            def.clip_predicted_boxes,
-        )?,
+        clip_predicted_boxes: dict_get_bool(d, "clip_predicted_boxes", def.clip_predicted_boxes)?,
         match_high_uses_activation_floor: dict_get_bool(
             d,
             "match_high_uses_activation_floor",
@@ -345,11 +343,7 @@ fn parse_tracker_config(d: &Bound<'_, PyDict>) -> PyResult<TrackerConfig> {
         dedup_active_only: dict_get_bool(d, "dedup_active_only", def.dedup_active_only)?,
         dedup_rank_hits_age_conf,
         spawn_nested_guard: dict_get_bool(d, "spawn_nested_guard", def.spawn_nested_guard)?,
-        spawn_overlap_iou_max: dict_get_f64(
-            d,
-            "spawn_overlap_iou_max",
-            def.spawn_overlap_iou_max,
-        )?,
+        spawn_overlap_iou_max: dict_get_f64(d, "spawn_overlap_iou_max", def.spawn_overlap_iou_max)?,
         dup_track_iou_thres: dict_get_f64(d, "dup_track_iou_thres", def.dup_track_iou_thres)?,
         dup_track_nested_iou: dict_get_f64(d, "dup_track_nested_iou", def.dup_track_nested_iou)?,
         dup_track_nested_iomin: dict_get_f64(
@@ -609,8 +603,8 @@ impl PyRustVectorGallery {
     #[new]
     #[pyo3(signature = (dim=512, max_entries=None, part_layout="half_split"))]
     fn new(dim: usize, max_entries: Option<usize>, part_layout: &str) -> PyResult<Self> {
-        let inner = RustVectorGallery::new(dim, max_entries, part_layout)
-            .map_err(PyValueError::new_err)?;
+        let inner =
+            RustVectorGallery::new(dim, max_entries, part_layout).map_err(PyValueError::new_err)?;
         Ok(Self {
             inner: RwLock::new(inner),
         })
@@ -785,5 +779,6 @@ impl PyRustVectorGallery {
 fn cv_edge_sdk_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustUnifiedTracker>()?;
     m.add_class::<PyRustVectorGallery>()?;
+    m.add_class::<PyRustMultiCamEngine>()?;
     Ok(())
 }

@@ -12,4 +12,6 @@ crate-type = ["cdylib", "rlib"]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+numpy = "0.28"
 pyo3 = { version = "0.28" }
+rayon = "1.12"

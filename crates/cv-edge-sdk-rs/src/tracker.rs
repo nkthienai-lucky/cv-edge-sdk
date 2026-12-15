@@ -29,6 +29,7 @@ pub struct TrackerConfig {
     pub min_biou_s2: f64,
     pub min_biou_s3: f64,
     pub occlusion_iou_threshold: f64,
+    pub compute_occlusion: bool,
     pub kalman: KalmanConfig,
 
     pub allocate_id_on_confirm: bool,
@@ -50,6 +51,7 @@ pub struct TrackerConfig {
     pub lost_pos_vel_damping_min_tsu: Option<usize>,
     pub enable_oru: bool,
     pub oru_obs_anchor_interp: bool,
+    pub oru_require_lost: bool,
     pub direction_gate_enabled: bool,
     pub direction_obs_anchor: bool,
     pub min_direction_speed_px: f64,
@@ -106,6 +108,7 @@ impl Default for TrackerConfig {
             min_biou_s2: 0.15,
             min_biou_s3: 0.10,
             occlusion_iou_threshold: 0.45,
+            compute_occlusion: true,
             kalman: KalmanConfig::default(),
             allocate_id_on_confirm: false,
             enable_stage3_ext: true,
@@ -125,6 +128,7 @@ impl Default for TrackerConfig {
             lost_pos_vel_damping_min_tsu: None,
             enable_oru: false,
             oru_obs_anchor_interp: false,
+            oru_require_lost: false,
             direction_gate_enabled: false,
             direction_obs_anchor: false,
             min_direction_speed_px: 2.0,
@@ -559,7 +563,10 @@ impl RustUnifiedTracker {
                     }
 
                     let mut c_val = 0.0;
-                    if use_direction_gate && cfg.ocm_weight > 0.0 && speed > 1e-6 && disp_norm > 1e-6
+                    if use_direction_gate
+                        && cfg.ocm_weight > 0.0
+                        && speed > 1e-6
+                        && disp_norm > 1e-6
                     {
                         let cos_v =
                             ((vx * disp_x + vy * disp_y) / (speed * disp_norm)).clamp(-1.0, 1.0);
@@ -595,7 +602,11 @@ impl RustUnifiedTracker {
         let was_lost = self.tracks[trk_idx].time_since_update > 1;
         let gap = frame_idx - self.tracks[trk_idx].last_obs_frame;
 
-        if cfg.enable_oru && cfg.oru_obs_anchor_interp && gap >= 2 {
+        if cfg.enable_oru
+            && cfg.oru_obs_anchor_interp
+            && gap >= 2
+            && (!cfg.oru_require_lost || was_lost)
+        {
             let [ox1, oy1, ox2, oy2] = self.tracks[trk_idx].last_obs_xyxy;
             let [dx1, dy1, dx2, dy2] = det.xyxy;
             let x0 = 0.5 * (ox1 + ox2);
@@ -636,8 +647,12 @@ impl RustUnifiedTracker {
                     ox2 + alpha * (dx2 - ox2),
                     oy2 + alpha * (dy2 - oy2),
                 ];
-                self.tracks[trk_idx].state =
-                    update_kalman(&self.tracks[trk_idx].state, interp, det.conf * 0.5, &cfg.kalman);
+                self.tracks[trk_idx].state = update_kalman(
+                    &self.tracks[trk_idx].state,
+                    interp,
+                    det.conf * 0.5,
+                    &cfg.kalman,
+                );
             }
             self.tracks[trk_idx].state =
                 update_kalman(&self.tracks[trk_idx].state, det.xyxy, conf_val, &cfg.kalman);
@@ -703,9 +718,7 @@ impl RustUnifiedTracker {
             self.tracks[trk_idx].class_id = det.class_id;
         }
 
-        let fast_hit = cfg
-            .fast_confirm_conf
-            .is_some_and(|thres| det.conf >= thres);
+        let fast_hit = cfg.fast_confirm_conf.is_some_and(|thres| det.conf >= thres);
         let need_confirm_id = count_hit
             && !self.tracks[trk_idx].confirmed
             && (self.tracks[trk_idx].hits >= cfg.min_consecutive_frames || fast_hit);
@@ -870,7 +883,9 @@ impl RustUnifiedTracker {
             .tracks
             .iter()
             .filter(|t| {
-                t.confirmed && t.track_id.is_some() && (include_coasting || t.time_since_update == 0)
+                t.confirmed
+                    && t.track_id.is_some()
+                    && (include_coasting || t.time_since_update == 0)
             })
             .collect();
         if active.is_empty() {
@@ -892,21 +907,24 @@ impl RustUnifiedTracker {
             })
             .collect();
 
+        let check_occlusion = cfg.compute_occlusion && cfg.occlusion_iou_threshold <= 1.0;
         let mut outputs = Vec::with_capacity(active.len());
         for (i, trk) in active.iter().enumerate() {
             let b = clipped[i];
             let mut occluded = false;
-            for (j, &other) in clipped.iter().enumerate() {
-                if j != i {
-                    let iou_val = box_iou_raw(b, other);
-                    let hit = if cfg.occlusion_strict_gt {
-                        iou_val > cfg.occlusion_iou_threshold
-                    } else {
-                        iou_val >= cfg.occlusion_iou_threshold
-                    };
-                    if hit {
-                        occluded = true;
-                        break;
+            if check_occlusion {
+                for (j, &other) in clipped.iter().enumerate() {
+                    if j != i {
+                        let iou_val = box_iou_raw(b, other);
+                        let hit = if cfg.occlusion_strict_gt {
+                            iou_val > cfg.occlusion_iou_threshold
+                        } else {
+                            iou_val >= cfg.occlusion_iou_threshold
+                        };
+                        if hit {
+                            occluded = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -949,7 +967,10 @@ impl RustUnifiedTracker {
         };
         let mut votes = BTreeMap::new();
         votes.insert(det.class_id, conf_val);
-        let obs_xy = [0.5 * (det.xyxy[0] + det.xyxy[2]), 0.5 * (det.xyxy[1] + det.xyxy[3])];
+        let obs_xy = [
+            0.5 * (det.xyxy[0] + det.xyxy[2]),
+            0.5 * (det.xyxy[1] + det.xyxy[3]),
+        ];
         let last_obs_state = state.clone();
         Tracklet {
             internal_id: iid,
@@ -1168,8 +1189,10 @@ impl RustUnifiedTracker {
                 }
             }
 
-            unmatched_confirmed_all.extend(s3_recent.into_iter().filter(|i| !matched_trks.contains(i)));
-            unmatched_confirmed_all.extend(s3_ext.into_iter().filter(|i| !matched_trks.contains(i)));
+            unmatched_confirmed_all
+                .extend(s3_recent.into_iter().filter(|i| !matched_trks.contains(i)));
+            unmatched_confirmed_all
+                .extend(s3_ext.into_iter().filter(|i| !matched_trks.contains(i)));
             unmatched_confirmed_all.extend(still_lost);
 
             // Stage 4 (tentative vs remaining high)
@@ -1297,10 +1320,7 @@ impl RustUnifiedTracker {
             cid_set.insert(d.class_id);
         }
         let cids: Vec<i64> = cid_set.into_iter().collect();
-        let s4_min_biou = self
-            .config
-            .min_biou_low
-            .unwrap_or(self.config.min_biou_s1);
+        let s4_min_biou = self.config.min_biou_low.unwrap_or(self.config.min_biou_s1);
         let tent_beta = self.config.tentative_beta.unwrap_or(0.0);
 
         let mut ordered_indices: Vec<usize> = Vec::new();
@@ -1544,7 +1564,9 @@ impl RustUnifiedTracker {
         let mut dets = Vec::with_capacity(raw_dets.len());
         for (idx, d) in raw_dets.into_iter().enumerate() {
             if !d.xyxy.iter().all(|v| v.is_finite()) {
-                return Err(format!("CV_TRACK_001: Detection[{idx}] xyxy contains NaN/Inf"));
+                return Err(format!(
+                    "CV_TRACK_001: Detection[{idx}] xyxy contains NaN/Inf"
+                ));
             }
             if !d.conf.is_finite() || d.conf < 0.0 {
                 return Err(format!("CV_TRACK_001: Detection[{idx}] conf invalid"));
@@ -1568,13 +1590,7 @@ impl RustUnifiedTracker {
         let high_indices: Vec<usize> = dets
             .iter()
             .enumerate()
-            .filter_map(|(i, d)| {
-                if d.conf >= high_floor {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(i, d)| if d.conf >= high_floor { Some(i) } else { None })
             .collect();
         let low_indices: Vec<usize> = dets
             .iter()
@@ -1717,10 +1733,7 @@ impl RustUnifiedTracker {
 
         // Stage 4
         if self.config.enable_stage4_low && !low_indices.is_empty() {
-            let s4_min_biou = self
-                .config
-                .min_biou_low
-                .unwrap_or(self.config.min_biou_s1);
+            let s4_min_biou = self.config.min_biou_low.unwrap_or(self.config.min_biou_s1);
             let mut stage4_trks: Vec<usize> = confirmed_active
                 .iter()
                 .copied()
@@ -1890,5 +1903,51 @@ mod tests {
         let closed = trk.flush_closed();
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].class_id, 42);
+    }
+
+    #[test]
+    fn test_compute_occlusion_false_and_oru_require_lost() {
+        let mut cfg = TrackerConfig::default();
+        cfg.compute_occlusion = false;
+        cfg.enable_oru = true;
+        cfg.oru_obs_anchor_interp = true;
+        cfg.oru_require_lost = true;
+        cfg.instant_confirm_conf = Some(0.5);
+        let mut trk = RustUnifiedTracker::new(cfg);
+        let dets = vec![
+            DetectionInput {
+                xyxy: [10.0, 20.0, 60.0, 90.0],
+                conf: 0.9,
+                class_id: 0,
+            },
+            DetectionInput {
+                xyxy: [22.0, 20.0, 72.0, 90.0],
+                conf: 0.9,
+                class_id: 0,
+            },
+        ];
+        let out0 = trk
+            .update(dets.clone(), 0, 0, Some((1280, 720)), None)
+            .unwrap();
+        assert_eq!(out0.len(), 2);
+        assert!(!out0[0].is_occluded);
+        assert!(!out0[1].is_occluded);
+        let skip = trk.predict_only(1, 33, Some((1280, 720)), true, None);
+        assert_eq!(skip.len(), 2);
+        let dets2 = vec![
+            DetectionInput {
+                xyxy: [18.0, 20.0, 68.0, 90.0],
+                conf: 0.9,
+                class_id: 0,
+            },
+            DetectionInput {
+                xyxy: [30.0, 20.0, 80.0, 90.0],
+                conf: 0.9,
+                class_id: 0,
+            },
+        ];
+        let out2 = trk.update(dets2, 2, 66, Some((1280, 720)), None).unwrap();
+        assert_eq!(out2.len(), 2);
+        assert!(!out2[0].is_occluded);
     }
 }

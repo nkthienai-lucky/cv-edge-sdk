@@ -2,7 +2,7 @@
 
 **Shared Thin Edge Computer Vision SDK (Python Core + Optional Rust PyO3 Acceleration) cho hệ sinh thái `AI-Engineer-CV`**
 
-> **Trạng thái:** **`v0.2.1 Release (M0–M3 + Wave 4 P0 Edge Optimizations)`** (`CV_VRAM_001/002`, `PrometheusMetricsBuilder`, `NvmlGpuProbe`/`StaticGpuProbe`, `VramBudgetGovernor`, `MultiTensorRunner` + `infer_gpu_tensors()` & dedicated CUDA stream, lazy `LiveFrameHub`, PyO3 zero-copy + AVX2+FMA + `RwLock`/`Mutex` GIL release; `rust-pyo3` CI PASS với `cv_edge_sdk_rs` wheel + `python-cpu` CI PASS + `3` Rust tests PASS)  
+> **Trạng thái:** **`v0.2.1 Release (M0–M3 + Wave 4 P0 Edge Optimizations + Wave 3 MultiCam Rayon)`** (`CV_VRAM_001/002`, `PrometheusMetricsBuilder`, `NvmlGpuProbe`/`StaticGpuProbe`, `VramBudgetGovernor`, `MultiTensorRunner` + `infer_gpu_tensors()` & dedicated CUDA stream, lazy `LiveFrameHub`, `PyRustMultiCamEngine` Rayon+NumPy packed multi-cam Tracking/Analytics/Overlay, `compute_occlusion`/`oru_require_lost` tracker options, PyO3 zero-copy + AVX2+FMA + `RwLock`/`Mutex` GIL release; `5` Rust tests PASS + `55 passed, 2 skipped` Python unit tests PASS)  
 > Thư viện dùng chung cho [**Project 1 (`edge-mtmc-tracker`)**](https://github.com/nkthienai-lucky/edge-mtmc-tracker), [**Project 2 (`smart-traffic-vn`)**](https://github.com/nkthienai-lucky/smart-traffic-vn), và [**Project 3 (`open-vocab-video-analytics`)**](https://github.com/nkthienai-lucky/open-vocab-video-analytics), đồng thời làm nền tảng cho **Project 4 (`bev-3d-perception`)** trong [`AI-Engineer-CV-Roadmap`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap).
 
 ---
@@ -31,7 +31,7 @@ flowchart LR
     end
 
     subgraph RUST["Optional Acceleration Crate (crates/cv-edge-sdk-rs — maturin)"]
-        RS["cv_edge_sdk_rs (PyRustUnifiedTracker + PyRustVectorGallery SIMD)"]
+        RS["cv_edge_sdk_rs (PyRustUnifiedTracker + PyRustVectorGallery SIMD + PyRustMultiCamEngine Rayon)"]
     end
 
     P1 --> SDK
