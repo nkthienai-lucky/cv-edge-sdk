@@ -1,7 +1,8 @@
 """Edge runtime primitives: SQLite WAL, LiveFrameHub, GPU probe, and VRAM governor."""
 
-from cv_edge_sdk.runtime.live_hub import LiveFrameHub
+from cv_edge_sdk.runtime.live_hub import LiveFrameHub, OverlayHub
 from cv_edge_sdk.runtime.nvml_probe import GpuMemoryProbe, NvmlGpuProbe, StaticGpuProbe
+from cv_edge_sdk.runtime.shm_ipc import ShmLatestSlot
 from cv_edge_sdk.runtime.sqlite_wal import SQLiteWalConnection
 from cv_edge_sdk.runtime.vram_governor import (
     GovernorState,
@@ -16,7 +17,9 @@ __all__ = [
     "GpuMemoryProbe",
     "LiveFrameHub",
     "NvmlGpuProbe",
+    "OverlayHub",
     "SQLiteWalConnection",
+    "ShmLatestSlot",
     "StaticGpuProbe",
     "TierLease",
     "TierName",

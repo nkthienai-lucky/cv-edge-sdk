@@ -240,35 +240,99 @@ class LazyQualityGate:
         sharpness_overrides: Mapping[int, float] | None = None,
     ) -> list[KeyframeCandidate]:
         """Evaluate track observations without mutating committed gate state (P1 phase 1)."""
+        if not items:
+            return []
         cfg = self.config
         fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
-        all_boxes = [box for _, _, box in items]
+        n_items = len(items)
+        all_boxes_seq = [box for _, _, box in items]
         if extra_boxes:
-            all_boxes.extend(extra_boxes)
+            all_boxes_seq.extend(extra_boxes)
+        all_boxes = np.asarray(all_boxes_seq, dtype=np.float64)
+        item_boxes = all_boxes[:n_items]
+
+        w_arr = np.maximum(0.0, item_boxes[:, 2] - item_boxes[:, 0])
+        h_arr = np.maximum(0.0, item_boxes[:, 3] - item_boxes[:, 1])
+        area_arr = w_arr * h_arr
+        min_areas = np.array(
+            [cfg.min_area_by_class.get(cls, cfg.default_min_area) for _, cls, _ in items],
+            dtype=np.float64,
+        )
+        margin = float(cfg.edge_margin_px)
+        geom_mask = (
+            (area_arr >= min_areas)
+            & (w_arr > 1.0)
+            & (h_arr > 1.0)
+            & (item_boxes[:, 0] >= margin)
+            & (item_boxes[:, 1] >= margin)
+            & (item_boxes[:, 2] <= (fw - margin))
+            & (item_boxes[:, 3] <= (fh - margin))
+        )
+        active_indices = np.flatnonzero(geom_mask)
+        if active_indices.size == 0:
+            return []
+
+        # Vectorized pairwise IoU against all boxes (excluding self)
+        sub_boxes = item_boxes[active_indices]
+        all_w = np.maximum(0.0, all_boxes[:, 2] - all_boxes[:, 0])
+        all_h = np.maximum(0.0, all_boxes[:, 3] - all_boxes[:, 1])
+        all_areas = all_w * all_h
+        sub_areas = area_arr[active_indices]
+
+        if all_boxes.shape[0] > 1:
+            ix1 = np.maximum(sub_boxes[:, 0:1], all_boxes[None, :, 0])
+            iy1 = np.maximum(sub_boxes[:, 1:2], all_boxes[None, :, 1])
+            ix2 = np.minimum(sub_boxes[:, 2:3], all_boxes[None, :, 2])
+            iy2 = np.minimum(sub_boxes[:, 3:4], all_boxes[None, :, 3])
+            inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+            union = sub_areas[:, None] + all_areas[None, :] - inter
+            iou_mat = np.zeros_like(union, dtype=np.float64)
+            np.divide(inter, union, out=iou_mat, where=union > 1e-9)
+            iou_mat[np.arange(active_indices.size), active_indices] = 0.0
+            max_ious = iou_mat.max(axis=1)
+
+            # Vectorized upper/lower half occlusion against all boxes (excluding self)
+            ymid = 0.5 * (sub_boxes[:, 1] + sub_boxes[:, 3])
+            tx = np.maximum(
+                0.0,
+                np.minimum(sub_boxes[:, 2:3], all_boxes[None, :, 2])
+                - np.maximum(sub_boxes[:, 0:1], all_boxes[None, :, 0]),
+            )
+            ty_top = np.maximum(
+                0.0,
+                np.minimum(ymid[:, None], all_boxes[None, :, 3])
+                - np.maximum(sub_boxes[:, 1:2], all_boxes[None, :, 1]),
+            )
+            ty_bot = np.maximum(
+                0.0,
+                np.minimum(sub_boxes[:, 3:4], all_boxes[None, :, 3])
+                - np.maximum(ymid[:, None], all_boxes[None, :, 1]),
+            )
+            top_area = np.maximum(1e-6, w_arr[active_indices] * (ymid - sub_boxes[:, 1]))
+            bot_area = np.maximum(1e-6, w_arr[active_indices] * (sub_boxes[:, 3] - ymid))
+            top_occ = (tx * ty_top) / top_area[:, None]
+            bot_occ = (tx * ty_bot) / bot_area[:, None]
+            row_ids = np.arange(active_indices.size)
+            top_occ[row_ids, active_indices] = 0.0
+            bot_occ[row_ids, active_indices] = 0.0
+            part_vis_top = np.clip(1.0 - top_occ.max(axis=1), 0.0, 1.0)
+            part_vis_bot = np.clip(1.0 - bot_occ.max(axis=1), 0.0, 1.0)
+        else:
+            max_ious = np.zeros(active_indices.size, dtype=np.float64)
+            part_vis_top = np.ones(active_indices.size, dtype=np.float64)
+            part_vis_bot = np.ones(active_indices.size, dtype=np.float64)
 
         candidates: list[KeyframeCandidate] = []
-        for idx, (track_id, class_label, box) in enumerate(items):
-            x1, y1, x2, y2 = box
-            w = max(0.0, x2 - x1)
-            h = max(0.0, y2 - y1)
-            area = w * h
-            min_area = cfg.min_area_by_class.get(class_label, cfg.default_min_area)
-            if area < min_area or w <= 1.0 or h <= 1.0:
-                continue
-
-            if (
-                x1 < cfg.edge_margin_px
-                or y1 < cfg.edge_margin_px
-                or x2 > (fw - cfg.edge_margin_px)
-                or y2 > (fh - cfg.edge_margin_px)
-            ):
-                continue
-
-            others = [b for j, b in enumerate(all_boxes) if j != idx]
-            max_iou = max((_box_iou(box, ob) for ob in others), default=0.0)
+        for pos, idx in enumerate(active_indices.tolist()):
+            max_iou = float(max_ious[pos])
             if max_iou > cfg.max_overlap_iou:
                 continue
 
+            part_vis = (float(part_vis_top[pos]), float(part_vis_bot[pos]))
+            if max(part_vis) < cfg.occlusion_threshold:
+                continue
+
+            track_id, class_label, box = items[idx]
             sharpness = (
                 float(sharpness_overrides[track_id])
                 if sharpness_overrides is not None and track_id in sharpness_overrides
@@ -277,10 +341,10 @@ class LazyQualityGate:
             if sharpness < cfg.min_sharpness:
                 continue
 
-            part_vis = _estimate_part_vis(box, others)
-            if max(part_vis) < cfg.occlusion_threshold:
-                continue
-
+            area = float(area_arr[idx])
+            w = float(w_arr[idx])
+            h = float(h_arr[idx])
+            x1, _, x2, y2 = box
             area_ref = cfg.area_ref_by_class.get(class_label, cfg.default_area_ref)
             area_score = min(1.0, area / max(1.0, area_ref))
             sharp_score = min(1.0, sharpness / max(1.0, cfg.min_sharpness * 4.0))

@@ -14,6 +14,7 @@ from cv_edge_sdk.inference.nv12_triton import (
     nv12_batch_letterbox_chw,
     nv12_batch_to_rgb_scaled,
     nv12_resize_gpu,
+    nv12_roi_crop_norm_gpu,
     nv12_to_rgb_chw,
 )
 from cv_edge_sdk.inference.onnx import OnnxTensorRunner
@@ -50,6 +51,7 @@ __all__ = [
     "nv12_batch_letterbox_chw",
     "nv12_batch_to_rgb_scaled",
     "nv12_resize_gpu",
+    "nv12_roi_crop_norm_gpu",
     "nv12_to_rgb_chw",
     "read_sidecar_meta",
     "sha256_file",
