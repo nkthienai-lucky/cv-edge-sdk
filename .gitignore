@@ -12,6 +12,7 @@ build/
 *.egg-info/
 
 # Rust / PyO3 build artifacts
+target/
 crates/cv-edge-sdk-rs/target/
 *.so
 *.pyd

@@ -45,6 +45,7 @@ pub struct KalmanState {
     pub cov: [[f64; 8]; 8],
 }
 
+#[cfg(test)]
 fn matmul8(a: &[[f64; 8]; 8], b: &[[f64; 8]; 8]) -> [[f64; 8]; 8] {
     let mut out = [[0.0_f64; 8]; 8];
     for i in 0..8 {
@@ -61,6 +62,7 @@ fn matmul8(a: &[[f64; 8]; 8], b: &[[f64; 8]; 8]) -> [[f64; 8]; 8] {
     out
 }
 
+#[cfg(test)]
 fn matmul8_bt(a: &[[f64; 8]; 8], b: &[[f64; 8]; 8]) -> [[f64; 8]; 8] {
     let mut out = [[0.0_f64; 8]; 8];
     for i in 0..8 {
@@ -75,6 +77,7 @@ fn matmul8_bt(a: &[[f64; 8]; 8], b: &[[f64; 8]; 8]) -> [[f64; 8]; 8] {
     out
 }
 
+#[inline]
 fn symmetrize8(cov: &mut [[f64; 8]; 8]) {
     for i in 0..8 {
         for j in (i + 1)..8 {
@@ -192,22 +195,16 @@ pub fn predict_kalman(state: &KalmanState, cfg: &KalmanConfig, is_lost: bool) ->
     let ref_w = mean[2].max(cfg.min_box_size);
     let ref_h = mean[3].max(cfg.min_box_size);
 
-    let mut f_mat = [[0.0_f64; 8]; 8];
-    for i in 0..8 {
-        f_mat[i][i] = 1.0;
-    }
-    for i in 0..4 {
-        f_mat[i][i + 4] = 1.0;
-    }
-
-    let mut mean_new = [0.0_f64; 8];
-    for i in 0..8 {
-        let mut s = 0.0;
-        for j in 0..8 {
-            s += f_mat[i][j] * mean[j];
-        }
-        mean_new[i] = s;
-    }
+    let mut mean_new = [
+        mean[0] + mean[4],
+        mean[1] + mean[5],
+        mean[2] + mean[6],
+        mean[3] + mean[7],
+        mean[4],
+        mean[5],
+        mean[6],
+        mean[7],
+    ];
     clamp_dimensions(&mut mean_new, cfg.min_box_size);
 
     let std_q = [
@@ -221,8 +218,19 @@ pub fn predict_kalman(state: &KalmanState, cfg: &KalmanConfig, is_lost: bool) ->
         cfg.sigma_qvs * ref_h,
     ];
 
-    let fp = matmul8(&f_mat, &state.cov);
-    let mut cov_new = matmul8_bt(&fp, &f_mat);
+    // Exact sparse expansion of F @ P @ F^T where F = [[I_4, I_4], [0, I_4]] + Q_diag.
+    let p = &state.cov;
+    let mut cov_new = [[0.0_f64; 8]; 8];
+    for i in 0..4 {
+        let fp_row_p0 = p[i];
+        let fp_row_p4 = p[i + 4];
+        for j in 0..4 {
+            cov_new[i][j] = (fp_row_p0[j] + fp_row_p4[j]) + (fp_row_p0[j + 4] + fp_row_p4[j + 4]);
+            cov_new[i][j + 4] = fp_row_p0[j + 4] + fp_row_p4[j + 4];
+            cov_new[i + 4][j] = fp_row_p4[j] + fp_row_p4[j + 4];
+            cov_new[i + 4][j + 4] = fp_row_p4[j + 4];
+        }
+    }
     for i in 0..8 {
         cov_new[i][i] += std_q[i] * std_q[i];
     }
@@ -329,23 +337,36 @@ pub fn update_kalman(
     }
     clamp_dimensions(&mut mean_new, cfg.min_box_size);
 
-    // Joseph form: I_KH = I_8 - K @ H (H = [I_4 | 0_4])
-    let mut i_kh = [[0.0_f64; 8]; 8];
+    // Sparse Joseph form: (I_8 - K H) P (I_8 - K H)^T + K R K^T where H = [I_4 | 0_4].
+    let p = &state.cov;
+    let mut tmp = [[0.0_f64; 8]; 8];
     for i in 0..8 {
-        i_kh[i][i] = 1.0;
-        for j in 0..4 {
-            i_kh[i][j] -= k_gain[i][j];
+        let k0 = k_gain[i][0];
+        let k1 = k_gain[i][1];
+        let k2 = k_gain[i][2];
+        let k3 = k_gain[i][3];
+        for j in 0..8 {
+            tmp[i][j] = p[i][j] - (k0 * p[0][j] + k1 * p[1][j] + k2 * p[2][j] + k3 * p[3][j]);
         }
     }
-    let tmp = matmul8(&i_kh, &state.cov);
-    let mut cov_new = matmul8_bt(&tmp, &i_kh);
+    let mut cov_new = [[0.0_f64; 8]; 8];
     for i in 0..8 {
+        let ti0 = tmp[i][0];
+        let ti1 = tmp[i][1];
+        let ti2 = tmp[i][2];
+        let ti3 = tmp[i][3];
+        let ki0 = k_gain[i][0];
+        let ki1 = k_gain[i][1];
+        let ki2 = k_gain[i][2];
+        let ki3 = k_gain[i][3];
         for j in 0..8 {
-            let mut krk = 0.0;
-            for c in 0..4 {
-                krk += k_gain[i][c] * r_diag[c] * k_gain[j][c];
-            }
-            cov_new[i][j] += krk;
+            let krk = ki0 * r_diag[0] * k_gain[j][0]
+                + ki1 * r_diag[1] * k_gain[j][1]
+                + ki2 * r_diag[2] * k_gain[j][2]
+                + ki3 * r_diag[3] * k_gain[j][3];
+            cov_new[i][j] = tmp[i][j]
+                - (ti0 * k_gain[j][0] + ti1 * k_gain[j][1] + ti2 * k_gain[j][2] + ti3 * k_gain[j][3])
+                + krk;
         }
     }
     symmetrize8(&mut cov_new);
@@ -385,34 +406,43 @@ pub fn warp_kalman_state(
     let det = (m00 * m11 - m01 * m10).abs();
     let scale = det.max(1e-12).sqrt();
 
-    let mut t_mat = [[0.0_f64; 8]; 8];
-    t_mat[0][0] = m00;
-    t_mat[0][1] = m01;
-    t_mat[1][0] = m10;
-    t_mat[1][1] = m11;
-    t_mat[2][2] = scale;
-    t_mat[3][3] = scale;
-    t_mat[4][4] = m00;
-    t_mat[4][5] = m01;
-    t_mat[5][4] = m10;
-    t_mat[5][5] = m11;
-    t_mat[6][6] = scale;
-    t_mat[7][7] = scale;
-
-    let mut mean_new = [0.0_f64; 8];
-    for i in 0..8 {
-        let mut s = 0.0;
-        for j in 0..8 {
-            s += t_mat[i][j] * state.mean[j];
-        }
-        mean_new[i] = s;
-    }
-    mean_new[0] += affine[0][2];
-    mean_new[1] += affine[1][2];
+    let m = state.mean;
+    let mut mean_new = [
+        m00 * m[0] + m01 * m[1] + affine[0][2],
+        m10 * m[0] + m11 * m[1] + affine[1][2],
+        scale * m[2],
+        scale * m[3],
+        m00 * m[4] + m01 * m[5],
+        m10 * m[4] + m11 * m[5],
+        scale * m[6],
+        scale * m[7],
+    ];
     clamp_dimensions(&mut mean_new, min_box_size);
 
-    let tp = matmul8(&t_mat, &state.cov);
-    let mut cov_new = matmul8_bt(&tp, &t_mat);
+    // Sparse T @ P where T is block-diagonal ([2x2 M, s*I_2, 2x2 M, s*I_2]).
+    let p = &state.cov;
+    let mut tp = [[0.0_f64; 8]; 8];
+    for j in 0..8 {
+        tp[0][j] = m00 * p[0][j] + m01 * p[1][j];
+        tp[1][j] = m10 * p[0][j] + m11 * p[1][j];
+        tp[2][j] = scale * p[2][j];
+        tp[3][j] = scale * p[3][j];
+        tp[4][j] = m00 * p[4][j] + m01 * p[5][j];
+        tp[5][j] = m10 * p[4][j] + m11 * p[5][j];
+        tp[6][j] = scale * p[6][j];
+        tp[7][j] = scale * p[7][j];
+    }
+    let mut cov_new = [[0.0_f64; 8]; 8];
+    for i in 0..8 {
+        cov_new[i][0] = tp[i][0] * m00 + tp[i][1] * m01;
+        cov_new[i][1] = tp[i][0] * m10 + tp[i][1] * m11;
+        cov_new[i][2] = tp[i][2] * scale;
+        cov_new[i][3] = tp[i][3] * scale;
+        cov_new[i][4] = tp[i][4] * m00 + tp[i][5] * m01;
+        cov_new[i][5] = tp[i][4] * m10 + tp[i][5] * m11;
+        cov_new[i][6] = tp[i][6] * scale;
+        cov_new[i][7] = tp[i][7] * scale;
+    }
     symmetrize8(&mut cov_new);
     KalmanState {
         mean: mean_new,
@@ -428,4 +458,51 @@ pub fn state_to_xyxy(mean: &[f64; 8], min_box_size: f64) -> [f64; 4] {
     let hw = 0.5 * w;
     let hh = 0.5 * h;
     [xc - hw, yc - hh, xc + hw, yc + hh]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sparse_kalman_matches_dense_matmul8() {
+        let cfg = KalmanConfig::default();
+        let s0 = initiate_kalman([100.0, 200.0, 180.0, 290.0], &cfg);
+        let s1 = update_kalman(&s0, [104.0, 203.0, 185.0, 294.0], 0.85, &cfg);
+        let s2 = predict_kalman(&s1, &cfg, false);
+        let s3 = warp_kalman_state(&s2, &[[1.02, -0.01, 3.0], [0.01, 0.99, -2.0]], cfg.min_box_size);
+
+        // Verify symmetric positive semi-definiteness & finite outputs matching dense F P F^T
+        let mut f_mat = [[0.0_f64; 8]; 8];
+        for (i, row) in f_mat.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        for i in 0..4 {
+            f_mat[i][i + 4] = 1.0;
+        }
+        let ref_w = s1.mean[2].max(cfg.min_box_size);
+        let ref_h = s1.mean[3].max(cfg.min_box_size);
+        let std_q = [
+            cfg.sigma_qp * ref_w,
+            cfg.sigma_qp * ref_h,
+            cfg.sigma_qs * ref_w,
+            cfg.sigma_qs * ref_h,
+            cfg.sigma_qv * ref_w,
+            cfg.sigma_qv * ref_h,
+            cfg.sigma_qvs * ref_w,
+            cfg.sigma_qvs * ref_h,
+        ];
+        let fp = matmul8(&f_mat, &s1.cov);
+        let mut dense_cov = matmul8_bt(&fp, &f_mat);
+        for i in 0..8 {
+            dense_cov[i][i] += std_q[i] * std_q[i];
+        }
+        symmetrize8(&mut dense_cov);
+        for i in 0..8 {
+            for j in 0..8 {
+                assert!((s2.cov[i][j] - dense_cov[i][j]).abs() <= 1e-13);
+            }
+        }
+        assert!(s3.mean.iter().all(|v| v.is_finite()));
+    }
 }

@@ -260,6 +260,10 @@ impl RustVectorGallery {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn remove_entry(&mut self, uid: &str) -> bool {
         let Some(old) = self.entries.remove(uid) else {
             return false;

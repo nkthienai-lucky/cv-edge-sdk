@@ -1,9 +1,9 @@
 //! Rayon-parallel multi-camera tracking, analytics, and compact overlay engine.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
-use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -54,12 +54,15 @@ pub type RustViolationEventTuple = (
     String,               // evidence_json
 );
 
-pub type CamStepResultTuple = (
-    usize,                          // n_tracks
-    Vec<OverlayRowTuple>,           // overlay_rows
-    Vec<RustFlowEventTuple>,        // new_flow_events
-    Vec<RustViolationEventTuple>,   // new_violations
-    Option<Vec<TrackOutputTuple>>,  // reid_tracks
+pub type PackedBatchArraysTuple = (
+    Vec<usize>,
+    Py<PyArray2<i64>>,
+    Py<PyArray2<f32>>,
+    Py<PyArray1<bool>>,
+    Vec<usize>,
+    Vec<Vec<RustFlowEventTuple>>,
+    Vec<Vec<RustViolationEventTuple>>,
+    Vec<Option<Vec<TrackOutputTuple>>>,
 );
 
 #[derive(Clone, Debug)]
@@ -213,6 +216,7 @@ struct RuleEntry {
     resolve_miss_streak: usize,
     anchor_world_xy: Option<(f64, f64)>,
     episode: usize,
+    last_seen_gen: u64,
 }
 
 impl Default for RuleEntry {
@@ -225,6 +229,7 @@ impl Default for RuleEntry {
             resolve_miss_streak: 0,
             anchor_world_xy: None,
             episode: 0,
+            last_seen_gen: 0,
         }
     }
 }
@@ -349,17 +354,33 @@ fn angle_against_unit(dx: f64, dy: f64, allowed: (f64, f64)) -> f64 {
     dot.clamp(-1.0, 1.0).acos().to_degrees()
 }
 
+#[derive(Clone, Copy)]
+enum EvPayload<'a> {
+    None,
+    WrongWay { angle_deg: f64, dist: f64, ts_ms: i64 },
+    WrongLane { zone_id: &'a str },
+    IllegalStop { zone_id: &'a str, drift: f64 },
+    Overspeed { eff_limit: f64, tolerance_kmh: f64 },
+}
+
 struct RustCamAnalytics {
     cfg: AnalyticsConfig,
+    rule_id_names: Vec<String>,
+    lane_rule_idx: Vec<u32>,
+    no_stop_rule_idx: Vec<u32>,
+    overspeed_rule_idx: u32,
     speed_hist: HashMap<i64, VecDeque<(i64, f64, f64)>>,
     speed_last_seen: HashMap<i64, i64>,
     line_anchors: HashMap<(i64, usize), (f64, f64)>,
     line_last_cross: HashMap<(i64, usize), i64>,
     line_last_seen: HashMap<i64, i64>,
     line_totals: Vec<[HashMap<i64, usize>; 2]>,
-    fsm_entries: HashMap<(i64, RuleKind, String), RuleEntry>,
+    fsm_entries: HashMap<(i64, RuleKind, u32), RuleEntry>,
     world_trajectories: HashMap<i64, VecDeque<(i64, f64, f64)>>,
+    last_world_by_tid: HashMap<i64, (f64, f64, bool)>,
     fsm_last_seen: HashMap<i64, i64>,
+    active_observed_set: HashSet<i64>,
+    frame_gen: u64,
     last_prune_ts_ms: i64,
 }
 
@@ -369,8 +390,36 @@ impl RustCamAnalytics {
         let line_totals = (0..n_lines)
             .map(|_| [HashMap::new(), HashMap::new()])
             .collect();
+        let mut rule_id_names = Vec::with_capacity(
+            cfg.lane_zones.len() + cfg.no_stop_zones.len() + 1,
+        );
+        let lane_rule_idx: Vec<u32> = cfg
+            .lane_zones
+            .iter()
+            .map(|z| {
+                let idx = rule_id_names.len() as u32;
+                rule_id_names.push(z.zone_id.clone());
+                idx
+            })
+            .collect();
+        let no_stop_rule_idx: Vec<u32> = cfg
+            .no_stop_zones
+            .iter()
+            .map(|z| {
+                let idx = rule_id_names.len() as u32;
+                rule_id_names.push(z.zone_id.clone());
+                idx
+            })
+            .collect();
+        let overspeed_rule_idx = rule_id_names.len() as u32;
+        rule_id_names.push("overspeed".to_string());
+
         Self {
             cfg,
+            rule_id_names,
+            lane_rule_idx,
+            no_stop_rule_idx,
+            overspeed_rule_idx,
             speed_hist: HashMap::new(),
             speed_last_seen: HashMap::new(),
             line_anchors: HashMap::new(),
@@ -379,7 +428,10 @@ impl RustCamAnalytics {
             line_totals,
             fsm_entries: HashMap::new(),
             world_trajectories: HashMap::new(),
+            last_world_by_tid: HashMap::new(),
             fsm_last_seen: HashMap::new(),
+            active_observed_set: HashSet::new(),
+            frame_gen: 0,
             last_prune_ts_ms: 0,
         }
     }
@@ -396,7 +448,10 @@ impl RustCamAnalytics {
         }
         self.fsm_entries.clear();
         self.world_trajectories.clear();
+        self.last_world_by_tid.clear();
         self.fsm_last_seen.clear();
+        self.active_observed_set.clear();
+        self.frame_gen = 0;
         self.last_prune_ts_ms = 0;
     }
 
@@ -526,18 +581,13 @@ impl RustCamAnalytics {
         }
     }
 
-    fn check_wrong_way(
-        &self,
-        tid: i64,
-        ts_ms: i64,
-        allowed_unit: (f64, f64),
-    ) -> (bool, String) {
+    fn check_wrong_way(&self, tid: i64, allowed_unit: (f64, f64)) -> (bool, f64, f64) {
         let Some(traj) = self.world_trajectories.get(&tid) else {
-            return (false, String::new());
+            return (false, 0.0, 0.0);
         };
         let n = traj.len();
         if n < 3 {
-            return (false, String::new());
+            return (false, 0.0, 0.0);
         }
         let min_dist = self.cfg.violations.wrong_way_min_dist_m;
         let min_angle = self.cfg.violations.wrong_way_min_angle_deg;
@@ -557,10 +607,10 @@ impl RustCamAnalytics {
             let dy_raw = traj[n - 1].2 - traj[0].2;
             let dist_raw = dx_raw.hypot(dy_raw);
             if dist_raw < min_dist || dist_raw <= 1e-6 {
-                return (false, String::new());
+                return (false, 0.0, 0.0);
             }
             if angle_against_unit(dx_raw, dy_raw, allowed_unit) <= min_angle {
-                return (false, String::new());
+                return (false, 0.0, 0.0);
             }
             if n == 3 {
                 for i in 0..(n - 1) {
@@ -568,7 +618,7 @@ impl RustCamAnalytics {
                     let sy = traj[i + 1].2 - traj[i].2;
                     if sx.hypot(sy) <= 1e-6 || angle_against_unit(sx, sy, allowed_unit) <= min_angle
                     {
-                        return (false, String::new());
+                        return (false, 0.0, 0.0);
                     }
                 }
             } else {
@@ -577,13 +627,18 @@ impl RustCamAnalytics {
                 if inner_dx.hypot(inner_dy) <= 1e-6
                     || angle_against_unit(inner_dx, inner_dy, allowed_unit) <= min_angle
                 {
-                    return (false, String::new());
+                    return (false, 0.0, 0.0);
                 }
-                let mut step_dxs: Vec<f64> = (0..(n - 1)).map(|i| traj[i + 1].1 - traj[i].1).collect();
-                let mut step_dys: Vec<f64> = (0..(n - 1)).map(|i| traj[i + 1].2 - traj[i].2).collect();
-                step_dxs.sort_by(|a, b| a.total_cmp(b));
-                step_dys.sort_by(|a, b| a.total_cmp(b));
-                let km = step_dxs.len();
+                // n is 4 or 5 -> at most 4 steps, stack-allocated
+                let km = n - 1;
+                let mut step_dxs = [0.0_f64; 4];
+                let mut step_dys = [0.0_f64; 4];
+                for i in 0..km {
+                    step_dxs[i] = traj[i + 1].1 - traj[i].1;
+                    step_dys[i] = traj[i + 1].2 - traj[i].2;
+                }
+                step_dxs[..km].sort_by(|a, b| a.total_cmp(b));
+                step_dys[..km].sort_by(|a, b| a.total_cmp(b));
                 let mid = km / 2;
                 let med_sx = if (km & 1) == 1 {
                     step_dxs[mid]
@@ -598,7 +653,7 @@ impl RustCamAnalytics {
                 if med_sx.hypot(med_sy) <= 1e-6
                     || angle_against_unit(med_sx, med_sy, allowed_unit) <= min_angle
                 {
-                    return (false, String::new());
+                    return (false, 0.0, 0.0);
                 }
             }
             (dx_raw, dy_raw)
@@ -606,46 +661,70 @@ impl RustCamAnalytics {
 
         let dist = dx.hypot(dy);
         if dist < min_dist || dist <= 1e-6 {
-            return (false, String::new());
+            return (false, 0.0, 0.0);
         }
         let angle_deg = angle_against_unit(dx, dy, allowed_unit);
         if angle_deg > min_angle {
-            let ev = format!(
-                "{{\"angle_deg\":{:.2},\"displacement_m\":{:.3},\"ts_ms\":{}}}",
-                angle_deg, dist, ts_ms
-            );
-            (true, ev)
+            (true, angle_deg, dist)
         } else {
-            (false, String::new())
+            (false, 0.0, 0.0)
         }
     }
 
-    fn step_miss_only(&mut self, key: &(i64, RuleKind, String)) {
-        if let Some(entry) = self.fsm_entries.get_mut(key) {
-            match entry.state {
-                FsmPhase::Idle => {}
-                FsmPhase::Suspect => {
-                    entry.suspect_miss_streak += 1;
-                    if entry.suspect_miss_streak > self.cfg.violations.suspect_grace_misses {
-                        entry.reset_to_idle();
-                    }
-                }
-                FsmPhase::Confirmed => {
-                    entry.resolve_miss_streak += 1;
-                    if entry.resolve_miss_streak >= self.cfg.violations.resolve_grace_frames {
-                        entry.reset_to_idle();
-                    }
+    #[inline]
+    fn advance_miss_entry(entry: &mut RuleEntry, rules: &ViolationRulesCfg) {
+        match entry.state {
+            FsmPhase::Idle => {}
+            FsmPhase::Suspect => {
+                entry.suspect_miss_streak += 1;
+                if entry.suspect_miss_streak > rules.suspect_grace_misses {
+                    entry.reset_to_idle();
                 }
             }
+            FsmPhase::Confirmed => {
+                entry.resolve_miss_streak += 1;
+                if entry.resolve_miss_streak >= rules.resolve_grace_frames {
+                    entry.reset_to_idle();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn format_evidence_json(payload: EvPayload<'_>, hit_frames: usize, elapsed_sec: f64) -> String {
+        match payload {
+            EvPayload::None => {
+                format!("{{\"hit_frames\":{hit_frames},\"duration_sec\":{elapsed_sec:.3}}}")
+            }
+            EvPayload::WrongWay {
+                angle_deg,
+                dist,
+                ts_ms,
+            } => format!(
+                "{{\"angle_deg\":{angle_deg:.2},\"displacement_m\":{dist:.3},\"ts_ms\":{ts_ms},\"hit_frames\":{hit_frames},\"duration_sec\":{elapsed_sec:.3}}}"
+            ),
+            EvPayload::WrongLane { zone_id } => format!(
+                "{{\"zone_id\":\"{zone_id}\",\"hit_frames\":{hit_frames},\"duration_sec\":{elapsed_sec:.3}}}"
+            ),
+            EvPayload::IllegalStop { zone_id, drift } => format!(
+                "{{\"zone_id\":\"{zone_id}\",\"drift_m\":{drift:.3},\"hit_frames\":{hit_frames},\"duration_sec\":{elapsed_sec:.3}}}"
+            ),
+            EvPayload::Overspeed {
+                eff_limit,
+                tolerance_kmh,
+            } => format!(
+                "{{\"speed_limit_kmh\":{eff_limit},\"tolerance_kmh\":{tolerance_kmh},\"hit_frames\":{hit_frames},\"duration_sec\":{elapsed_sec:.3}}}"
+            ),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn step_entry(
         &mut self,
-        key: (i64, RuleKind, String),
+        key: (i64, RuleKind, u32),
+        gen: u64,
         matched: bool,
-        ev_prefix: &str,
+        payload: EvPayload<'_>,
         track: &TrackOutputRecord,
         world_xy: Option<(f64, f64)>,
         speed_kmh: Option<f64>,
@@ -656,12 +735,14 @@ impl RustCamAnalytics {
         out_events: &mut Vec<RustViolationEventTuple>,
     ) {
         if !matched {
-            if self.fsm_entries.contains_key(&key) {
-                self.step_miss_only(&key);
+            if let Some(entry) = self.fsm_entries.get_mut(&key) {
+                entry.last_seen_gen = gen;
+                Self::advance_miss_entry(entry, &self.cfg.violations);
             }
             return;
         }
-        let entry = self.fsm_entries.entry(key.clone()).or_default();
+        let entry = self.fsm_entries.entry(key).or_default();
+        entry.last_seen_gen = gen;
         match entry.state {
             FsmPhase::Idle => {
                 entry.state = FsmPhase::Suspect;
@@ -689,26 +770,16 @@ impl RustCamAnalytics {
             entry.state = FsmPhase::Confirmed;
             entry.episode += 1;
             let rule_str = key.1.as_str();
+            let rule_name = &self.rule_id_names[key.2 as usize];
             let event_id = format!(
                 "{}_{}_{}_t{}_ep{}",
-                self.cfg.camera_id, rule_str, key.2, key.0, entry.episode
+                self.cfg.camera_id, rule_str, rule_name, key.0, entry.episode
             );
-            let ev_json = if ev_prefix.is_empty() {
-                format!(
-                    "{{\"hit_frames\":{},\"duration_sec\":{:.3}}}",
-                    entry.hit_frames, elapsed_sec
-                )
-            } else {
-                let inner = ev_prefix.trim_end_matches('}');
-                format!(
-                    "{},\"hit_frames\":{},\"duration_sec\":{:.3}}}",
-                    inner, entry.hit_frames, elapsed_sec
-                )
-            };
+            let ev_json = Self::format_evidence_json(payload, entry.hit_frames, elapsed_sec);
             out_events.push((
                 event_id,
                 rule_str.to_string(),
-                key.2,
+                rule_name.clone(),
                 key.0,
                 track.class_id,
                 speed_kmh,
@@ -735,8 +806,10 @@ impl RustCamAnalytics {
     ) -> (Vec<RustFlowEventTuple>, Vec<RustViolationEventTuple>) {
         let mut flow_events = Vec::new();
         let mut violation_events = Vec::new();
-        let mut seen_fsm_keys: Vec<(i64, RuleKind, String)> = Vec::new();
-        let mut active_observed_ids: Vec<i64> = Vec::new();
+        self.frame_gen += 1;
+        let gen = self.frame_gen;
+        self.active_observed_set.clear();
+        let mut containing_lanes: Vec<usize> = Vec::new();
 
         for tr in tracks {
             let tid = tr.track_id;
@@ -756,11 +829,16 @@ impl RustCamAnalytics {
             if tr.time_since_update > 0 {
                 continue;
             }
-            active_observed_ids.push(tid);
+            self.active_observed_set.insert(tid);
 
             let fx = 0.5 * (tr.xyxy[0] + tr.xyxy[2]);
             let fy = tr.xyxy[3];
             let (raw_world_xy, _in_roi, usable_world) = self.evaluate_point(fx, fy);
+            if let Some((wx, wy)) = raw_world_xy {
+                self.last_world_by_tid.insert(tid, (wx, wy, usable_world));
+            } else {
+                self.last_world_by_tid.insert(tid, (0.0, 0.0, false));
+            }
 
             // 1. Speed estimation
             let speed_kmh = if usable_world {
@@ -850,7 +928,7 @@ impl RustCamAnalytics {
             }
 
             // 3. Violation FSM
-            let mut containing_lanes: Vec<usize> = Vec::new();
+            containing_lanes.clear();
             for (li, lane) in self.cfg.lane_zones.iter().enumerate() {
                 if point_in_polygon_pts(fx, fy, &lane.poly_px, lane.bbox) {
                     containing_lanes.push(li);
@@ -859,16 +937,24 @@ impl RustCamAnalytics {
 
             if self.cfg.violations.lane_applicable_classes.contains(&tr.class_id) {
                 for &li in &containing_lanes {
-                    let lane_id = self.cfg.lane_zones[li].zone_id.clone();
+                    let rule_idx = self.lane_rule_idx[li];
                     let unit_dir = self.cfg.lane_zones[li].unit_dir;
                     if let Some(ud) = unit_dir {
-                        let ww_key = (tid, RuleKind::WrongWay, lane_id.clone());
-                        seen_fsm_keys.push(ww_key.clone());
-                        let (matched, ev) = self.check_wrong_way(tid, ts_ms, ud);
+                        let ww_key = (tid, RuleKind::WrongWay, rule_idx);
+                        let (matched, angle_deg, dist) = self.check_wrong_way(tid, ud);
                         self.step_entry(
                             ww_key,
+                            gen,
                             matched,
-                            &ev,
+                            if matched {
+                                EvPayload::WrongWay {
+                                    angle_deg,
+                                    dist,
+                                    ts_ms,
+                                }
+                            } else {
+                                EvPayload::None
+                            },
                             tr,
                             usable_world_xy,
                             speed_kmh,
@@ -880,18 +966,20 @@ impl RustCamAnalytics {
                         );
                     }
 
-                    let wl_key = (tid, RuleKind::WrongLane, lane_id.clone());
-                    seen_fsm_keys.push(wl_key.clone());
+                    let wl_key = (tid, RuleKind::WrongLane, rule_idx);
                     let wl_matched = !self.cfg.lane_zones[li].allowed_classes.contains(&tr.class_id);
-                    let wl_ev = if wl_matched {
-                        format!("{{\"zone_id\":\"{}\"}}", lane_id)
-                    } else {
-                        String::new()
-                    };
+                    let zone_id_str = self.cfg.lane_zones[li].zone_id.clone();
                     self.step_entry(
                         wl_key,
+                        gen,
                         wl_matched,
-                        &wl_ev,
+                        if wl_matched {
+                            EvPayload::WrongLane {
+                                zone_id: &zone_id_str,
+                            }
+                        } else {
+                            EvPayload::None
+                        },
                         tr,
                         usable_world_xy,
                         speed_kmh,
@@ -920,42 +1008,46 @@ impl RustCamAnalytics {
                 if !inside {
                     continue;
                 }
-                let zone_id = self.cfg.no_stop_zones[nsi].zone_id.clone();
+                let rule_idx = self.no_stop_rule_idx[nsi];
                 let dwell_sec = self.cfg.no_stop_zones[nsi].dwell_threshold_sec;
-                let ns_key = (tid, RuleKind::IllegalStop, zone_id.clone());
-                seen_fsm_keys.push(ns_key.clone());
+                let zone_id_str = self.cfg.no_stop_zones[nsi].zone_id.clone();
+                let ns_key = (tid, RuleKind::IllegalStop, rule_idx);
 
-                let (matched, ev) = if let (Some(wxy), Some(spd)) = (usable_world_xy, speed_kmh) {
-                    if !spd.is_finite() || spd > self.cfg.violations.illegal_stop_max_kmh {
-                        (false, String::new())
-                    } else {
-                        let entry = self.fsm_entries.entry(ns_key.clone()).or_default();
-                        if let Some(anchor) = entry.anchor_world_xy {
-                            let drift = (wxy.0 - anchor.0).hypot(wxy.1 - anchor.1);
-                            if drift > self.cfg.violations.illegal_stop_max_drift_m {
-                                entry.anchor_world_xy = Some(wxy);
-                                (false, String::new())
-                            } else {
-                                (
-                                    true,
-                                    format!("{{\"zone_id\":\"{}\",\"drift_m\":{:.3}}}", zone_id, drift),
-                                )
-                            }
+                let (matched, drift_val) =
+                    if let (Some(wxy), Some(spd)) = (usable_world_xy, speed_kmh) {
+                        if !spd.is_finite() || spd > self.cfg.violations.illegal_stop_max_kmh {
+                            (false, 0.0)
                         } else {
-                            entry.anchor_world_xy = Some(wxy);
-                            (
-                                true,
-                                format!("{{\"zone_id\":\"{}\",\"drift_m\":0.0}}", zone_id),
-                            )
+                            let entry = self.fsm_entries.entry(ns_key).or_default();
+                            entry.last_seen_gen = gen;
+                            if let Some(anchor) = entry.anchor_world_xy {
+                                let drift = (wxy.0 - anchor.0).hypot(wxy.1 - anchor.1);
+                                if drift > self.cfg.violations.illegal_stop_max_drift_m {
+                                    entry.anchor_world_xy = Some(wxy);
+                                    (false, 0.0)
+                                } else {
+                                    (true, drift)
+                                }
+                            } else {
+                                entry.anchor_world_xy = Some(wxy);
+                                (true, 0.0)
+                            }
                         }
-                    }
-                } else {
-                    (false, String::new())
-                };
+                    } else {
+                        (false, 0.0)
+                    };
                 self.step_entry(
                     ns_key,
+                    gen,
                     matched,
-                    &ev,
+                    if matched {
+                        EvPayload::IllegalStop {
+                            zone_id: &zone_id_str,
+                            drift: drift_val,
+                        }
+                    } else {
+                        EvPayload::None
+                    },
                     tr,
                     usable_world_xy,
                     speed_kmh,
@@ -973,8 +1065,7 @@ impl RustCamAnalytics {
                 .overspeed_applicable_classes
                 .contains(&tr.class_id)
             {
-                let os_key = (tid, RuleKind::Overspeed, "overspeed".to_string());
-                seen_fsm_keys.push(os_key.clone());
+                let os_key = (tid, RuleKind::Overspeed, self.overspeed_rule_idx);
                 let mut eff_limit = f64::INFINITY;
                 let mut found_limit = false;
                 for &li in &containing_lanes {
@@ -988,18 +1079,19 @@ impl RustCamAnalytics {
                 }
                 let os_matched =
                     speed_kmh.is_some_and(|s| s > eff_limit + self.cfg.violations.overspeed_tolerance_kmh);
-                let os_ev = if os_matched {
-                    format!(
-                        "{{\"speed_limit_kmh\":{},\"tolerance_kmh\":{}}}",
-                        eff_limit, self.cfg.violations.overspeed_tolerance_kmh
-                    )
-                } else {
-                    String::new()
-                };
+                let tol = self.cfg.violations.overspeed_tolerance_kmh;
                 self.step_entry(
                     os_key,
+                    gen,
                     os_matched,
-                    &os_ev,
+                    if os_matched {
+                        EvPayload::Overspeed {
+                            eff_limit,
+                            tolerance_kmh: tol,
+                        }
+                    } else {
+                        EvPayload::None
+                    },
                     tr,
                     usable_world_xy,
                     speed_kmh,
@@ -1012,15 +1104,16 @@ impl RustCamAnalytics {
             }
         }
 
-        // Step miss-only for active observed tracks that were not evaluated on a rule key.
-        let miss_keys: Vec<(i64, RuleKind, String)> = self
-            .fsm_entries
-            .keys()
-            .filter(|k| active_observed_ids.contains(&k.0) && !seen_fsm_keys.contains(k))
-            .cloned()
-            .collect();
-        for key in miss_keys {
-            self.step_miss_only(&key);
+        // O(E) pass stepping miss-only for active tracks not seen in any rule on this frame_gen.
+        let rules = &self.cfg.violations;
+        let active_set = &self.active_observed_set;
+        for (&(tid, _, _), entry) in &mut self.fsm_entries {
+            if entry.last_seen_gen != gen
+                && entry.state != FsmPhase::Idle
+                && active_set.contains(&tid)
+            {
+                Self::advance_miss_entry(entry, rules);
+            }
         }
 
         // Periodic stale track pruning matching TrafficAnalyticsEngine.process_frame cadence.
@@ -1050,7 +1143,7 @@ impl RustCamAnalytics {
             last_speed_by_tid.remove(&tid);
         }
 
-        let stale_line: Vec<i64> = self
+        let stale_line: HashSet<i64> = self
             .line_last_seen
             .iter()
             .filter_map(|(&tid, &ts)| if ts < cutoff_ts_ms { Some(tid) } else { None })
@@ -1065,7 +1158,7 @@ impl RustCamAnalytics {
                 .retain(|(tid, _), _| !stale_line.contains(tid));
         }
 
-        let stale_fsm: Vec<i64> = self
+        let stale_fsm: HashSet<i64> = self
             .fsm_last_seen
             .iter()
             .filter_map(|(&tid, &ts)| if ts < cutoff_ts_ms { Some(tid) } else { None })
@@ -1074,6 +1167,7 @@ impl RustCamAnalytics {
             for tid in &stale_fsm {
                 self.fsm_last_seen.remove(tid);
                 self.world_trajectories.remove(tid);
+                self.last_world_by_tid.remove(tid);
             }
             self.fsm_entries
                 .retain(|(tid, _, _), _| !stale_fsm.contains(tid));
@@ -1092,6 +1186,37 @@ impl RustCamAnalytics {
     }
 }
 
+struct CompactOverlayItem {
+    tid: i64,
+    class_id: i64,
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    spd_int: i64,
+    vx: f32,
+    vy: f32,
+    world_x: f32,
+    world_y: f32,
+    world_usable: bool,
+}
+
+type CompactStepResultTuple = (
+    usize,
+    Vec<CompactOverlayItem>,
+    Vec<RustFlowEventTuple>,
+    Vec<RustViolationEventTuple>,
+    Option<Vec<TrackOutputTuple>>,
+);
+
+type CamStepResultTuple = (
+    usize,
+    Vec<OverlayRowTuple>,
+    Vec<RustFlowEventTuple>,
+    Vec<RustViolationEventTuple>,
+    Option<Vec<TrackOutputTuple>>,
+);
+
 struct CamSlot {
     frame_wh: (i64, i64),
     phase: i64,
@@ -1103,7 +1228,7 @@ struct CamSlot {
 
 impl CamSlot {
     #[allow(clippy::too_many_arguments)]
-    fn step(
+    fn step_compact(
         &mut self,
         dets: Vec<DetectionInput>,
         frame_idx: i64,
@@ -1114,7 +1239,7 @@ impl CamSlot {
         analytics_on_detect_only: bool,
         need_reid: bool,
         build_overlay: bool,
-    ) -> Result<CamStepResultTuple, String> {
+    ) -> Result<CompactStepResultTuple, String> {
         let tracks = if did_detect {
             self.tracker
                 .update(dets, frame_idx, ts_ms, Some(self.frame_wh), None)?
@@ -1137,15 +1262,15 @@ impl CamSlot {
             (Vec::new(), Vec::new())
         };
 
-        let overlay_rows = if build_overlay {
+        let overlay_items = if build_overlay {
             let mut rows = Vec::with_capacity(n_tracks);
-            let mut active_k: Vec<i64> = Vec::with_capacity(n_tracks);
+            let mut active_k: HashSet<i64> = HashSet::with_capacity(n_tracks);
             for tr in &tracks {
                 if tr.time_since_update > 0 || (tr.hits < 2 && tr.conf < 0.30) {
                     continue;
                 }
                 let tid = tr.track_id;
-                active_k.push(tid);
+                active_k.insert(tid);
                 let x1 = tr.xyxy[0];
                 let y1 = tr.xyxy[1];
                 let x2 = tr.xyxy[2];
@@ -1165,18 +1290,37 @@ impl CamSlot {
                     (0.0, 0.0)
                 };
                 self.kinematics.insert(tid, (cx, cy, t_sec, vx, vy));
-                let spd_int = self.last_speed_by_tid.get(&tid).map(|v| *v as i64);
-                rows.push((
+                let spd_int = self.last_speed_by_tid.get(&tid).map_or(-1, |v| *v as i64);
+                let (wx, wy, w_usable) = if let Some(ana) = self.analytics.as_ref() {
+                    if run_analytics {
+                        ana.last_world_by_tid
+                            .get(&tid)
+                            .copied()
+                            .unwrap_or((0.0, 0.0, false))
+                    } else {
+                        let (raw_xy, _in_roi, usable) = ana.evaluate_point(cx, y2);
+                        match raw_xy {
+                            Some((xm, ym)) => (xm, ym, usable),
+                            None => (0.0, 0.0, false),
+                        }
+                    }
+                } else {
+                    (0.0, 0.0, false)
+                };
+                rows.push(CompactOverlayItem {
                     tid,
-                    tr.class_id,
-                    x1 as i64,
-                    y1 as i64,
-                    x2 as i64,
-                    y2 as i64,
+                    class_id: tr.class_id,
+                    x1: x1 as i64,
+                    y1: y1 as i64,
+                    x2: x2 as i64,
+                    y2: y2 as i64,
                     spd_int,
-                    (vx as i64) as f64,
-                    (vy as i64) as f64,
-                ));
+                    vx: (vx as i64) as f32,
+                    vy: (vy as i64) as f32,
+                    world_x: wx as f32,
+                    world_y: wy as f32,
+                    world_usable: w_usable,
+                });
             }
             self.kinematics.retain(|k, _| active_k.contains(k));
             rows
@@ -1209,11 +1353,59 @@ impl CamSlot {
 
         Ok((
             n_tracks,
-            overlay_rows,
+            overlay_items,
             flow_events,
             violation_events,
             reid_tracks,
         ))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        dets: Vec<DetectionInput>,
+        frame_idx: i64,
+        ts_ms: i64,
+        t_sec: f64,
+        did_detect: bool,
+        stride: i64,
+        analytics_on_detect_only: bool,
+        need_reid: bool,
+        build_overlay: bool,
+    ) -> Result<CamStepResultTuple, String> {
+        let (n_tracks, items, flows, viols, reid) = self.step_compact(
+            dets,
+            frame_idx,
+            ts_ms,
+            t_sec,
+            did_detect,
+            stride,
+            analytics_on_detect_only,
+            need_reid,
+            build_overlay,
+        )?;
+        let ov_rows = items
+            .into_iter()
+            .map(|it| {
+                (
+                    it.tid,
+                    it.class_id,
+                    it.x1,
+                    it.y1,
+                    it.x2,
+                    it.y2,
+                    if it.spd_int >= 0 {
+                        Some(it.spd_int)
+                    } else {
+                        None
+                    },
+                    it.vx as f64,
+                    it.vy as f64,
+                )
+            })
+            .collect();
+        Ok((n_tracks, ov_rows, flows, viols, reid))
     }
 }
 
@@ -1610,100 +1802,150 @@ impl PyRustMultiCamEngine {
         det_classes: PyReadonlyArray1<'_, i64>,
         det_offsets: Vec<usize>,
     ) -> PyResult<Vec<CamStepResultTuple>> {
-        let b_len = cam_indices.len();
-        if frame_indices.len() != b_len
-            || ts_ms_list.len() != b_len
-            || clip_times.len() != b_len
-            || did_detect.len() != b_len
-            || det_slot_for_cam.len() != b_len
-        {
-            return Err(PyValueError::new_err("step_batch_packed batch lengths mismatch"));
-        }
-        for &cidx in &cam_indices {
-            if cidx >= self.cams.len() {
-                return Err(PyValueError::new_err(format!("cam_idx out of bounds: {cidx}")));
-            }
-        }
-        if det_boxes.shape().len() != 2 || det_boxes.shape()[1] != 5 {
-            return Err(PyValueError::new_err("det_boxes must have shape (N, 5)"));
-        }
-        if det_classes.shape().len() != 1 || det_classes.shape()[0] != det_boxes.shape()[0] {
-            return Err(PyValueError::new_err("det_classes must have shape (N,)"));
-        }
-
-        let boxes_slice = det_boxes
-            .as_slice()
-            .map_err(|e| PyValueError::new_err(format!("det_boxes must be C-contiguous: {e}")))?;
-        let cls_slice = det_classes
-            .as_slice()
-            .map_err(|e| PyValueError::new_err(format!("det_classes must be C-contiguous: {e}")))?;
-        let total_dets = det_classes.len();
-
-        let stride = detect_stride.max(1);
-        let jobs: Vec<(usize, i64, i64, f64, bool, i64)> = (0..b_len)
-            .map(|k| {
-                (
-                    cam_indices[k],
-                    frame_indices[k],
-                    ts_ms_list[k],
-                    clip_times[k],
-                    did_detect[k],
-                    det_slot_for_cam[k],
-                )
+        let compact = self.step_batch_compact_inner(
+            py,
+            cam_indices,
+            frame_indices,
+            ts_ms_list,
+            clip_times,
+            did_detect,
+            det_slot_for_cam,
+            detect_stride,
+            analytics_on_detect_only,
+            need_reid,
+            build_overlay,
+            det_boxes,
+            det_classes,
+            det_offsets,
+        )?;
+        Ok(compact
+            .into_iter()
+            .map(|(n_tracks, items, flows, viols, reid)| {
+                let ov_rows = items
+                    .into_iter()
+                    .map(|it| {
+                        (
+                            it.tid,
+                            it.class_id,
+                            it.x1,
+                            it.y1,
+                            it.x2,
+                            it.y2,
+                            if it.spd_int >= 0 {
+                                Some(it.spd_int)
+                            } else {
+                                None
+                            },
+                            it.vx as f64,
+                            it.vy as f64,
+                        )
+                    })
+                    .collect();
+                (n_tracks, ov_rows, flows, viols, reid)
             })
-            .collect();
-
-        let results: Result<Vec<CamStepResultTuple>, String> = py.detach(|| {
-            jobs.par_iter()
-                .map(|&(cam_idx, frame_idx, ts_ms, t_sec, det_flag, slot)| {
-                    let dets = if det_flag && slot >= 0 {
-                        let s_idx = slot as usize;
-                        if s_idx + 1 >= det_offsets.len() {
-                            return Err(format!("det_offsets out of bounds for slot {s_idx}"));
-                        }
-                        let start = det_offsets[s_idx];
-                        let end = det_offsets[s_idx + 1];
-                        if end > total_dets || start > end {
-                            return Err(format!("Invalid det_offsets [{start}..{end}]"));
-                        }
-                        let mut v = Vec::with_capacity(end - start);
-                        for di in start..end {
-                            let base = di * 5;
-                            v.push(DetectionInput {
-                                xyxy: [
-                                    boxes_slice[base] as f64,
-                                    boxes_slice[base + 1] as f64,
-                                    boxes_slice[base + 2] as f64,
-                                    boxes_slice[base + 3] as f64,
-                                ],
-                                conf: boxes_slice[base + 4] as f64,
-                                class_id: cls_slice[di],
-                            });
-                        }
-                        v
-                    } else {
-                        Vec::new()
-                    };
-
-                    let mut cam = self.cams[cam_idx].lock().unwrap_or_else(|e| e.into_inner());
-                    cam.step(
-                        dets,
-                        frame_idx,
-                        ts_ms,
-                        t_sec,
-                        det_flag,
-                        stride,
-                        analytics_on_detect_only,
-                        need_reid,
-                        build_overlay,
-                    )
-                })
-                .collect()
-        });
-
-        results.map_err(PyValueError::new_err)
+            .collect())
     }
 
+    #[pyo3(signature = (
+        cam_indices,
+        frame_indices,
+        ts_ms_list,
+        clip_times,
+        did_detect,
+        det_slot_for_cam,
+        detect_stride,
+        analytics_on_detect_only,
+        need_reid,
+        build_overlay,
+        det_boxes,
+        det_classes,
+        det_offsets
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_packed_arrays(
+        &self,
+        py: Python<'_>,
+        cam_indices: Vec<usize>,
+        frame_indices: Vec<i64>,
+        ts_ms_list: Vec<i64>,
+        clip_times: Vec<f64>,
+        did_detect: Vec<bool>,
+        det_slot_for_cam: Vec<i64>,
+        detect_stride: i64,
+        analytics_on_detect_only: bool,
+        need_reid: bool,
+        build_overlay: bool,
+        det_boxes: PyReadonlyArray2<'_, f32>,
+        det_classes: PyReadonlyArray1<'_, i64>,
+        det_offsets: Vec<usize>,
+    ) -> PyResult<PackedBatchArraysTuple> {
+        let compact = self.step_batch_compact_inner(
+            py,
+            cam_indices,
+            frame_indices,
+            ts_ms_list,
+            clip_times,
+            did_detect,
+            det_slot_for_cam,
+            detect_stride,
+            analytics_on_detect_only,
+            need_reid,
+            build_overlay,
+            det_boxes,
+            det_classes,
+            det_offsets,
+        )?;
+        let b_len = compact.len();
+        let total_ov: usize = compact.iter().map(|c| c.1.len()).sum();
+
+        let mut n_tracks_vec = Vec::with_capacity(b_len);
+        let mut ov_i64_flat = Vec::with_capacity(total_ov * 7);
+        let mut ov_f32_flat = Vec::with_capacity(total_ov * 4);
+        let mut ov_usable_flat = Vec::with_capacity(total_ov);
+        let mut ov_offsets = Vec::with_capacity(b_len + 1);
+        ov_offsets.push(0);
+        let mut flows_all = Vec::with_capacity(b_len);
+        let mut viols_all = Vec::with_capacity(b_len);
+        let mut reid_all = Vec::with_capacity(b_len);
+
+        let mut cur_off = 0_usize;
+        for (n_tracks, items, flows, viols, reid) in compact {
+            n_tracks_vec.push(n_tracks);
+            for it in &items {
+                ov_i64_flat.extend_from_slice(&[
+                    it.tid, it.class_id, it.x1, it.y1, it.x2, it.y2, it.spd_int,
+                ]);
+                ov_f32_flat.extend_from_slice(&[it.vx, it.vy, it.world_x, it.world_y]);
+                ov_usable_flat.push(it.world_usable);
+            }
+            cur_off += items.len();
+            ov_offsets.push(cur_off);
+            flows_all.push(flows);
+            viols_all.push(viols);
+            reid_all.push(reid);
+        }
+
+        let ov_i64_arr = PyArray1::from_vec(py, ov_i64_flat)
+            .reshape([total_ov, 7])?
+            .unbind();
+        let ov_f32_arr = PyArray1::from_vec(py, ov_f32_flat)
+            .reshape([total_ov, 4])?
+            .unbind();
+        let ov_usable_arr = PyArray1::from_vec(py, ov_usable_flat).unbind();
+
+        Ok((
+            n_tracks_vec,
+            ov_i64_arr,
+            ov_f32_arr,
+            ov_usable_arr,
+            ov_offsets,
+            flows_all,
+            viols_all,
+            reid_all,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
     fn flow_totals(&self, cam_idx: usize) -> PyResult<HashMap<String, HashMap<String, HashMap<i64, usize>>>> {
         let cam = self
             .cams
@@ -1757,6 +1999,124 @@ impl PyRustMultiCamEngine {
                 ana.reset();
             }
         }
+    }
+}
+
+impl PyRustMultiCamEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_compact_inner(
+        &self,
+        py: Python<'_>,
+        cam_indices: Vec<usize>,
+        frame_indices: Vec<i64>,
+        ts_ms_list: Vec<i64>,
+        clip_times: Vec<f64>,
+        did_detect: Vec<bool>,
+        det_slot_for_cam: Vec<i64>,
+        detect_stride: i64,
+        analytics_on_detect_only: bool,
+        need_reid: bool,
+        build_overlay: bool,
+        det_boxes: PyReadonlyArray2<'_, f32>,
+        det_classes: PyReadonlyArray1<'_, i64>,
+        det_offsets: Vec<usize>,
+    ) -> PyResult<Vec<CompactStepResultTuple>> {
+        let b_len = cam_indices.len();
+        if frame_indices.len() != b_len
+            || ts_ms_list.len() != b_len
+            || clip_times.len() != b_len
+            || did_detect.len() != b_len
+            || det_slot_for_cam.len() != b_len
+        {
+            return Err(PyValueError::new_err("step_batch_packed batch lengths mismatch"));
+        }
+        for &cidx in &cam_indices {
+            if cidx >= self.cams.len() {
+                return Err(PyValueError::new_err(format!("cam_idx out of bounds: {cidx}")));
+            }
+        }
+        if det_boxes.shape().len() != 2 || det_boxes.shape()[1] != 5 {
+            return Err(PyValueError::new_err("det_boxes must have shape (N, 5)"));
+        }
+        if det_classes.shape().len() != 1 || det_classes.shape()[0] != det_boxes.shape()[0] {
+            return Err(PyValueError::new_err("det_classes must have shape (N,)"));
+        }
+        if !det_boxes.is_c_contiguous() || !det_classes.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "det_boxes and det_classes must be C-contiguous",
+            ));
+        }
+
+        let boxes_slice = det_boxes
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(format!("det_boxes must be C-contiguous: {e}")))?;
+        let cls_slice = det_classes
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(format!("det_classes must be C-contiguous: {e}")))?;
+        let total_dets = det_classes.len();
+
+        let stride = detect_stride.max(1);
+        let jobs: Vec<(usize, i64, i64, f64, bool, i64)> = (0..b_len)
+            .map(|k| {
+                (
+                    cam_indices[k],
+                    frame_indices[k],
+                    ts_ms_list[k],
+                    clip_times[k],
+                    did_detect[k],
+                    det_slot_for_cam[k],
+                )
+            })
+            .collect();
+
+        let results = py.detach(|| {
+            jobs.par_iter()
+                .map(|&(cam_idx, frame_idx, ts_ms, t_sec, det_flag, slot)| {
+                    let dets = if det_flag && slot >= 0 {
+                        let s_idx = slot as usize;
+                        if s_idx + 1 >= det_offsets.len() {
+                            return Err(format!("det_offsets out of bounds for slot {s_idx}"));
+                        }
+                        let start = det_offsets[s_idx];
+                        let end = det_offsets[s_idx + 1];
+                        if end > total_dets || start > end {
+                            return Err(format!("Invalid det_offsets [{start}..{end}]"));
+                        }
+                        let mut v = Vec::with_capacity(end - start);
+                        for (rel_i, &cid_val) in cls_slice[start..end].iter().enumerate() {
+                            let base = (start + rel_i) * 5;
+                            v.push(DetectionInput {
+                                xyxy: [
+                                    boxes_slice[base] as f64,
+                                    boxes_slice[base + 1] as f64,
+                                    boxes_slice[base + 2] as f64,
+                                    boxes_slice[base + 3] as f64,
+                                ],
+                                conf: boxes_slice[base + 4] as f64,
+                                class_id: cid_val,
+                            });
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut cam = self.cams[cam_idx].lock().unwrap_or_else(|e| e.into_inner());
+                    cam.step_compact(
+                        dets,
+                        frame_idx,
+                        ts_ms,
+                        t_sec,
+                        det_flag,
+                        stride,
+                        analytics_on_detect_only,
+                        need_reid,
+                        build_overlay,
+                    )
+                })
+                .collect::<Result<Vec<_>, String>>()
+        });
+        results.map_err(PyValueError::new_err)
     }
 }
 

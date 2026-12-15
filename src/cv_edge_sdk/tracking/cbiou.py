@@ -8,6 +8,11 @@ from typing import Literal
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+try:
+    from cv_edge_sdk_rs import solve_lsap as _rust_solve_lsap
+except ImportError:  # pragma: no cover - optional compiled Rust extension
+    _rust_solve_lsap = None
+
 _LARGE_SIDE_THRESHOLD = 1e150
 
 
@@ -127,10 +132,13 @@ def compute_iomin_matrix(
 
 def linear_match(cost_matrix: np.ndarray, max_cost: float = 1.0) -> list[tuple[int, int]]:
     """Solve linear sum assignment and retain pairs with cost <= max_cost."""
-    cost = np.asarray(cost_matrix, dtype=np.float64)
+    cost = np.ascontiguousarray(cost_matrix, dtype=np.float64)
     if cost.ndim != 2 or cost.shape[0] == 0 or cost.shape[1] == 0:
         return []
-    row_ind, col_ind = linear_sum_assignment(cost)
+    if _rust_solve_lsap is not None:
+        row_ind, col_ind = _rust_solve_lsap(cost)
+    else:
+        row_ind, col_ind = linear_sum_assignment(cost)
     matches: list[tuple[int, int]] = []
     for r, c in zip(row_ind.tolist(), col_ind.tolist(), strict=True):
         if float(cost[r, c]) <= max_cost:
