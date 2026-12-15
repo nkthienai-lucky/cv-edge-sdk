@@ -507,42 +507,46 @@ impl RustCamAnalytics {
         }
 
         let step = if n <= 8 { 1 } else { ((n - 1) / 7).max(1) };
-        let mut sampled: Vec<(i64, f64, f64)> = Vec::with_capacity(9);
+        let mut sampled = [(0_i64, 0.0_f64, 0.0_f64); 15];
+        let mut m = 0_usize;
         let mut idx = 0;
-        while idx < n {
-            sampled.push(hist[idx]);
+        while idx < n && m < 15 {
+            sampled[m] = hist[idx];
+            m += 1;
             idx += step;
         }
-        if sampled.last().map(|p| p.0) != Some(hist[n - 1].0) {
-            sampled.push(hist[n - 1]);
+        if m > 0 && sampled[m - 1].0 != hist[n - 1].0 && m < 15 {
+            sampled[m] = hist[n - 1];
+            m += 1;
         }
 
         let min_pair_ms = self.cfg.speed.min_pair_dt_sec * 1000.0;
-        let m = sampled.len();
-        let mut speeds_mps: Vec<f64> = Vec::with_capacity(28);
+        let mut speeds_mps = [0.0_f64; 105];
+        let mut s_len = 0_usize;
         for i in 0..m.saturating_sub(1) {
             let (ti, xi, yi) = sampled[i];
-            for &(tj, xj, yj) in &sampled[(i + 1)..] {
+            for &(tj, xj, yj) in &sampled[(i + 1)..m] {
                 let dt_ms = tj - ti;
                 if (dt_ms as f64) < min_pair_ms {
                     continue;
                 }
                 let inv_dt = 1000.0 / (dt_ms as f64);
                 let spd = ((xj - xi) * inv_dt).hypot((yj - yi) * inv_dt);
-                if spd.is_finite() {
-                    speeds_mps.push(spd);
+                if spd.is_finite() && s_len < 105 {
+                    speeds_mps[s_len] = spd;
+                    s_len += 1;
                 }
             }
         }
 
-        let median_kmh = if !speeds_mps.is_empty() {
-            speeds_mps.sort_by(|a, b| a.total_cmp(b));
-            let k = speeds_mps.len();
-            let mid = k / 2;
-            let med_mps = if (k & 1) == 1 {
-                speeds_mps[mid]
+        let median_kmh = if s_len > 0 {
+            let slice = &mut speeds_mps[..s_len];
+            slice.sort_by(|a, b| a.total_cmp(b));
+            let mid = s_len / 2;
+            let med_mps = if (s_len & 1) == 1 {
+                slice[mid]
             } else {
-                0.5 * (speeds_mps[mid - 1] + speeds_mps[mid])
+                0.5 * (slice[mid - 1] + slice[mid])
             };
             med_mps * 3.6
         } else {
@@ -1224,6 +1228,7 @@ struct CamSlot {
     analytics: Option<RustCamAnalytics>,
     last_speed_by_tid: HashMap<i64, f64>,
     kinematics: HashMap<i64, (f64, f64, f64, f64, f64)>,
+    scratch_active_k: HashSet<i64>,
 }
 
 impl CamSlot {
@@ -1264,13 +1269,13 @@ impl CamSlot {
 
         let overlay_items = if build_overlay {
             let mut rows = Vec::with_capacity(n_tracks);
-            let mut active_k: HashSet<i64> = HashSet::with_capacity(n_tracks);
+            self.scratch_active_k.clear();
             for tr in &tracks {
                 if tr.time_since_update > 0 || (tr.hits < 2 && tr.conf < 0.30) {
                     continue;
                 }
                 let tid = tr.track_id;
-                active_k.insert(tid);
+                self.scratch_active_k.insert(tid);
                 let x1 = tr.xyxy[0];
                 let y1 = tr.xyxy[1];
                 let x2 = tr.xyxy[2];
@@ -1297,12 +1302,14 @@ impl CamSlot {
                             .get(&tid)
                             .copied()
                             .unwrap_or((0.0, 0.0, false))
-                    } else {
+                    } else if need_reid {
                         let (raw_xy, _in_roi, usable) = ana.evaluate_point(cx, y2);
                         match raw_xy {
                             Some((xm, ym)) => (xm, ym, usable),
                             None => (0.0, 0.0, false),
                         }
+                    } else {
+                        (0.0, 0.0, false)
                     }
                 } else {
                     (0.0, 0.0, false)
@@ -1322,7 +1329,8 @@ impl CamSlot {
                     world_usable: w_usable,
                 });
             }
-            self.kinematics.retain(|k, _| active_k.contains(k));
+            let active_set = &self.scratch_active_k;
+            self.kinematics.retain(|k, _| active_set.contains(k));
             rows
         } else {
             Vec::new()
@@ -1731,12 +1739,24 @@ fn parse_analytics_config(d: &Bound<'_, PyDict>, frame_wh: (i64, i64)) -> PyResu
 #[pyclass(name = "RustMultiCamEngine")]
 pub struct PyRustMultiCamEngine {
     cams: Vec<Mutex<CamSlot>>,
+    pool: Option<rayon::ThreadPool>,
 }
 
 #[pymethods]
 impl PyRustMultiCamEngine {
     #[new]
-    fn new(cam_specs: Vec<Bound<'_, PyDict>>) -> PyResult<Self> {
+    #[pyo3(signature = (cam_specs, num_threads=None))]
+    fn new(cam_specs: Vec<Bound<'_, PyDict>>, num_threads: Option<usize>) -> PyResult<Self> {
+        let pool = match num_threads {
+            Some(0) => return Err(PyValueError::new_err("num_threads must be >= 1")),
+            Some(n) => Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .map_err(|e| PyValueError::new_err(format!("Failed to build Rayon pool: {e}")))?,
+            ),
+            None => None,
+        };
         let mut cams = Vec::with_capacity(cam_specs.len());
         for spec in cam_specs {
             let wh_obj = spec
@@ -1764,9 +1784,10 @@ impl PyRustMultiCamEngine {
                 analytics,
                 last_speed_by_tid: HashMap::new(),
                 kinematics: HashMap::new(),
+                scratch_active_k: HashSet::new(),
             }));
         }
-        Ok(Self { cams })
+        Ok(Self { cams, pool })
     }
 
     #[pyo3(signature = (
@@ -2070,51 +2091,66 @@ impl PyRustMultiCamEngine {
             .collect();
 
         let results = py.detach(|| {
-            jobs.par_iter()
-                .map(|&(cam_idx, frame_idx, ts_ms, t_sec, det_flag, slot)| {
-                    let dets = if det_flag && slot >= 0 {
-                        let s_idx = slot as usize;
-                        if s_idx + 1 >= det_offsets.len() {
-                            return Err(format!("det_offsets out of bounds for slot {s_idx}"));
-                        }
-                        let start = det_offsets[s_idx];
-                        let end = det_offsets[s_idx + 1];
-                        if end > total_dets || start > end {
-                            return Err(format!("Invalid det_offsets [{start}..{end}]"));
-                        }
-                        let mut v = Vec::with_capacity(end - start);
-                        for (rel_i, &cid_val) in cls_slice[start..end].iter().enumerate() {
-                            let base = (start + rel_i) * 5;
-                            v.push(DetectionInput {
-                                xyxy: [
-                                    boxes_slice[base] as f64,
-                                    boxes_slice[base + 1] as f64,
-                                    boxes_slice[base + 2] as f64,
-                                    boxes_slice[base + 3] as f64,
-                                ],
-                                conf: boxes_slice[base + 4] as f64,
-                                class_id: cid_val,
-                            });
-                        }
-                        v
-                    } else {
-                        Vec::new()
-                    };
+            let run_one = |&(cam_idx, frame_idx, ts_ms, t_sec, det_flag, slot): &(
+                usize,
+                i64,
+                i64,
+                f64,
+                bool,
+                i64,
+            )| {
+                let dets = if det_flag && slot >= 0 {
+                    let s_idx = slot as usize;
+                    if s_idx + 1 >= det_offsets.len() {
+                        return Err(format!("det_offsets out of bounds for slot {s_idx}"));
+                    }
+                    let start = det_offsets[s_idx];
+                    let end = det_offsets[s_idx + 1];
+                    if end > total_dets || start > end {
+                        return Err(format!("Invalid det_offsets [{start}..{end}]"));
+                    }
+                    let mut v = Vec::with_capacity(end - start);
+                    for (rel_i, &cid_val) in cls_slice[start..end].iter().enumerate() {
+                        let base = (start + rel_i) * 5;
+                        v.push(DetectionInput {
+                            xyxy: [
+                                boxes_slice[base] as f64,
+                                boxes_slice[base + 1] as f64,
+                                boxes_slice[base + 2] as f64,
+                                boxes_slice[base + 3] as f64,
+                            ],
+                            conf: boxes_slice[base + 4] as f64,
+                            class_id: cid_val,
+                        });
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
 
-                    let mut cam = self.cams[cam_idx].lock().unwrap_or_else(|e| e.into_inner());
-                    cam.step_compact(
-                        dets,
-                        frame_idx,
-                        ts_ms,
-                        t_sec,
-                        det_flag,
-                        stride,
-                        analytics_on_detect_only,
-                        need_reid,
-                        build_overlay,
-                    )
-                })
-                .collect::<Result<Vec<_>, String>>()
+                let mut cam = self.cams[cam_idx].lock().unwrap_or_else(|e| e.into_inner());
+                cam.step_compact(
+                    dets,
+                    frame_idx,
+                    ts_ms,
+                    t_sec,
+                    det_flag,
+                    stride,
+                    analytics_on_detect_only,
+                    need_reid,
+                    build_overlay,
+                )
+            };
+
+            if jobs.len() <= 4 {
+                jobs.iter().map(run_one).collect::<Result<Vec<_>, String>>()
+            } else if let Some(pool) = self.pool.as_ref() {
+                pool.install(|| jobs.par_iter().map(run_one).collect::<Result<Vec<_>, String>>())
+            } else {
+                jobs.par_iter()
+                    .map(run_one)
+                    .collect::<Result<Vec<_>, String>>()
+            }
         });
         results.map_err(PyValueError::new_err)
     }
@@ -2184,6 +2220,7 @@ mod tests {
                     )))),
                     last_speed_by_tid: HashMap::new(),
                     kinematics: HashMap::new(),
+                    scratch_active_k: HashSet::new(),
                 })
             })
             .collect();
@@ -2228,6 +2265,7 @@ mod tests {
             analytics: Some(RustCamAnalytics::new(synthetic_analytics_cfg("cam_test"))),
             last_speed_by_tid: HashMap::new(),
             kinematics: HashMap::new(),
+            scratch_active_k: HashSet::new(),
         };
 
         // Move downward at ~72 km/h (20 m/s = 200 px/s => 20 px per 100 ms), crossing y=200 line

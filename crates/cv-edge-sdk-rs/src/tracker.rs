@@ -1198,7 +1198,20 @@ impl RustUnifiedTracker {
         ts_ms: i64,
         frame_wh: Option<(i64, i64)>,
     ) {
-        let cfg = self.config.clone();
+        let beta_1 = self.config.beta_1;
+        let min_biou_s1 = self.config.min_biou_s1;
+        let b_base = self.config.b_base;
+        let min_biou_s2 = self.config.min_biou_s2;
+        let stage3_max_tsu = self.config.stage3_max_tsu;
+        let enable_stage4_low = self.config.enable_stage4_low;
+        let min_biou_s3 = self.config.min_biou_s3;
+        let enable_stage3_ext = self.config.enable_stage3_ext;
+        let stage4_tentative_low_biou = self.config.stage4_tentative_low_biou;
+        let cross_class_matching = self.config.cross_class_matching;
+        let cross_class_min_biou = self.config.cross_class_min_biou;
+        let clip_predicted_boxes = self.config.clip_predicted_boxes;
+        let kalman_min_box_size = self.config.kalman.min_box_size;
+        let activation_thres = self.config.activation_thres;
         let mut cid_set = BTreeSet::new();
         for t in &self.tracks {
             cid_set.insert(t.class_id);
@@ -1257,8 +1270,8 @@ impl RustUnifiedTracker {
                 &confirmed_active,
                 &cls_high,
                 dets,
-                cfg.beta_1,
-                cfg.min_biou_s1,
+                beta_1,
+                min_biou_s1,
                 frame_wh,
                 false,
                 false,
@@ -1297,8 +1310,8 @@ impl RustUnifiedTracker {
                 &s2_tracks,
                 &rem_high,
                 dets,
-                cfg.b_base,
-                cfg.min_biou_s2,
+                b_base,
+                min_biou_s2,
                 frame_wh,
                 true,
                 true,
@@ -1334,16 +1347,16 @@ impl RustUnifiedTracker {
                 .copied()
                 .filter(|&i| {
                     let tsu = self.tracks[i].time_since_update;
-                    tsu > 2 && tsu <= cfg.stage3_max_tsu
+                    tsu > 2 && tsu <= stage3_max_tsu
                 })
                 .collect();
             let still_lost: Vec<usize> = rem_s2_trks
                 .iter()
                 .copied()
-                .filter(|&i| self.tracks[i].time_since_update > cfg.stage3_max_tsu)
+                .filter(|&i| self.tracks[i].time_since_update > stage3_max_tsu)
                 .collect();
 
-            if cfg.enable_stage4_low && !s3_recent.is_empty() && !cls_low.is_empty() {
+            if enable_stage4_low && !s3_recent.is_empty() && !cls_low.is_empty() {
                 Self::match_stage_with_scratch(
                     &self.tracks,
                     &self.config,
@@ -1351,8 +1364,8 @@ impl RustUnifiedTracker {
                     &s3_recent,
                     &cls_low,
                     dets,
-                    cfg.b_base,
-                    cfg.min_biou_s3,
+                    b_base,
+                    min_biou_s3,
                     frame_wh,
                     true,
                     true,
@@ -1378,8 +1391,8 @@ impl RustUnifiedTracker {
                 .copied()
                 .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
-            if cfg.enable_stage3_ext
-                && cfg.enable_stage4_low
+            if enable_stage3_ext
+                && enable_stage4_low
                 && !s3_ext.is_empty()
                 && !rem_low.is_empty()
             {
@@ -1390,8 +1403,8 @@ impl RustUnifiedTracker {
                     &s3_ext,
                     &rem_low,
                     dets,
-                    cfg.b_base,
-                    cfg.min_biou_s3.max(0.25),
+                    b_base,
+                    min_biou_s3.max(0.25),
                     frame_wh,
                     true,
                     true,
@@ -1434,8 +1447,8 @@ impl RustUnifiedTracker {
                 &tentative_trks,
                 &rem_high,
                 dets,
-                cfg.beta_1,
-                cfg.min_biou_s1,
+                beta_1,
+                min_biou_s1,
                 frame_wh,
                 false,
                 false,
@@ -1466,7 +1479,7 @@ impl RustUnifiedTracker {
                 .copied()
                 .filter(|&j| !self.scratch.used_dets[j])
                 .collect();
-            if let Some(s4b_biou) = cfg.stage4_tentative_low_biou {
+            if let Some(s4b_biou) = stage4_tentative_low_biou {
                 if !rem_tent.is_empty() && !rem_low.is_empty() {
                     Self::match_stage_with_scratch(
                         &self.tracks,
@@ -1475,8 +1488,8 @@ impl RustUnifiedTracker {
                         &rem_tent,
                         &rem_low,
                         dets,
-                        cfg.beta_1,
-                        cfg.min_biou_s3.max(s4b_biou),
+                        beta_1,
+                        min_biou_s3.max(s4b_biou),
                         frame_wh,
                         false,
                         false,
@@ -1506,7 +1519,7 @@ impl RustUnifiedTracker {
         }
 
         // Stage 3b: deferred cross-class compatible recovery
-        if cfg.cross_class_matching
+        if cross_class_matching
             && !unmatched_confirmed_all.is_empty()
             && !unmatched_high_dets_all.is_empty()
         {
@@ -1517,8 +1530,8 @@ impl RustUnifiedTracker {
                 &unmatched_confirmed_all,
                 &unmatched_high_dets_all,
                 dets,
-                cfg.b_base,
-                cfg.min_biou_s2.max(cfg.cross_class_min_biou),
+                b_base,
+                min_biou_s2.max(cross_class_min_biou),
                 frame_wh,
                 true,
                 true,
@@ -1547,8 +1560,8 @@ impl RustUnifiedTracker {
             .iter()
             .filter(|t| t.confirmed && t.time_since_update == 0)
             .map(|t| {
-                let b = if cfg.clip_predicted_boxes {
-                    clip_xyxy(t.xyxy, frame_wh, cfg.kalman.min_box_size)
+                let b = if clip_predicted_boxes {
+                    clip_xyxy(t.xyxy, frame_wh, kalman_min_box_size)
                 } else {
                     t.xyxy
                 };
@@ -1561,7 +1574,7 @@ impl RustUnifiedTracker {
                 continue;
             }
             let det = &dets[dj];
-            if det.conf < cfg.activation_thres {
+            if det.conf < activation_thres {
                 continue;
             }
             if self.spawn_blocked_by_guard(det, &guard_entries) {
