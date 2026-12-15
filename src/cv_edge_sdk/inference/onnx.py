@@ -26,6 +26,7 @@ class OnnxTensorRunner:
         require_cuda: bool = False,
         param_cap: int | None = None,
         max_onnx_mb: float | None = None,
+        intra_op_num_threads: int | None = None,
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._path = Path(model_path)
@@ -60,12 +61,19 @@ class OnnxTensorRunner:
             if use_cuda and hasattr(ort, "preload_dlls"):
                 with contextlib.suppress(Exception):
                     ort.preload_dlls()
+            sess_opts = ort.SessionOptions()
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_opts.enable_mem_pattern = True
+            if intra_op_num_threads is not None and intra_op_num_threads > 0:
+                sess_opts.intra_op_num_threads = int(intra_op_num_threads)
             providers = (
                 ["CUDAExecutionProvider", "CPUExecutionProvider"]
                 if use_cuda
                 else ["CPUExecutionProvider"]
             )
-            self._session: Any = ort.InferenceSession(str(self._path), providers=providers)
+            self._session: Any = ort.InferenceSession(
+                str(self._path), sess_options=sess_opts, providers=providers
+            )
         except AppError:
             raise
         except Exception as exc:
@@ -149,9 +157,9 @@ class OnnxTensorRunner:
     def imgsz_hw(self) -> tuple[int, int] | None:
         return self._imgsz_hw
 
-    def infer(self, batch: np.ndarray) -> np.ndarray:
+    def infer(self, batch: np.ndarray, *, check_finite: bool = True) -> np.ndarray:
         arr = np.asarray(batch, dtype=np.float32)
-        if not np.isfinite(arr).all():
+        if check_finite and not np.isfinite(arr).all():
             raise AppError(
                 "CV_MODEL_002",
                 "Non-finite values in ONNX inference batch",
@@ -164,6 +172,44 @@ class OnnxTensorRunner:
             raise AppError(
                 "CV_MODEL_002",
                 f"ONNX inference failed: {exc}",
+                registry=self._registry,
+            ) from exc
+
+    def infer_io_binding(self, cuda_tensor: Any) -> np.ndarray:
+        """Execute zero-H2D ONNX Runtime CUDA inference via IOBinding on a float32 CUDA tensor."""
+        if not bool(getattr(cuda_tensor, "is_cuda", False)):
+            raise AppError(
+                "CV_MODEL_002",
+                "infer_io_binding requires a CUDA tensor",
+                registry=self._registry,
+            )
+        dtype_str = str(getattr(cuda_tensor, "dtype", ""))
+        if not dtype_str.endswith("float32"):
+            raise AppError(
+                "CV_MODEL_002",
+                f"infer_io_binding requires float32 CUDA tensor, got {dtype_str}",
+                registry=self._registry,
+            )
+        device_id = int(getattr(getattr(cuda_tensor, "device", None), "index", 0) or 0)
+        t_contig = cuda_tensor if cuda_tensor.is_contiguous() else cuda_tensor.contiguous()
+        shape = tuple(int(d) for d in t_contig.shape)
+        try:
+            binding = self._session.io_binding()
+            binding.bind_input(
+                name=self._input_name,
+                device_type="cuda",
+                device_id=device_id,
+                element_type=np.float32,
+                shape=shape,
+                buffer_ptr=int(t_contig.data_ptr()),
+            )
+            binding.bind_output(self._output_name, "cpu")
+            self._session.run_with_iobinding(binding)
+            return np.asarray(binding.copy_outputs_to_cpu()[0], dtype=np.float32)
+        except Exception as exc:
+            raise AppError(
+                "CV_MODEL_002",
+                f"ONNX IOBinding inference failed: {exc}",
                 registry=self._registry,
             ) from exc
 

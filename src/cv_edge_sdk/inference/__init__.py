@@ -11,6 +11,7 @@ from cv_edge_sdk.inference.multi_tensor import (
 )
 from cv_edge_sdk.inference.nv12_triton import (
     is_triton_nv12_available,
+    nv12_batch_letterbox_chw,
     nv12_batch_to_rgb_scaled,
     nv12_to_rgb_chw,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "create_tensor_runner",
     "is_triton_nv12_available",
     "normalize_tensor_shape",
+    "nv12_batch_letterbox_chw",
     "nv12_batch_to_rgb_scaled",
     "nv12_to_rgb_chw",
     "read_sidecar_meta",
