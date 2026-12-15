@@ -17,6 +17,7 @@ crates/cv-edge-sdk-rs/target/
 *.so
 *.pyd
 *.dll
+*.whl
 
 # Model weights, engines, IR, calibration & runtime outputs
 *.pt
