@@ -9,11 +9,17 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cv_edge_sdk.ingest import FFmpegCpuSource, FFmpegNvdecSource, SharedCpuFFmpegMultiSource
+from cv_edge_sdk.ingest import (
+    FFmpegCpuSource,
+    FFmpegNvdecSource,
+    OpenCvVideoSource,
+    SharedCpuFFmpegMultiSource,
+    probe_video_stream,
+)
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import StructuredLogger
 
@@ -292,3 +298,24 @@ def test_nvdec_fallback_warning_does_not_leak_input_uri_secrets(
     assert "CV_INGEST_002" in logged
     for fragment in secrets:
         assert fragment not in logged
+
+
+@pytest.mark.parametrize(("uri", "secrets", "shown"), _SECRET_URIS)
+@pytest.mark.parametrize("kind", ["probe", "opencv"])
+def test_cv_ingest_001_does_not_leak_input_uri_secrets(
+    kind: str, uri: str, secrets: tuple[str, ...], shown: str
+) -> None:
+    cap = MagicMock()
+    cap.isOpened.return_value = False
+    with patch("cv2.VideoCapture", return_value=cap), pytest.raises(AppError) as exc_info:
+        if kind == "probe":
+            probe_video_stream(uri)
+        else:
+            OpenCvVideoSource(uri).open()
+    err = exc_info.value
+    assert err.code_str == "CV_INGEST_001"
+    assert err.message == f"Failed to open video source: {shown}"
+    assert err.details == {"source_uri": shown}
+    exposed = f"{err} {err.message} {err.details!r}"
+    for fragment in secrets:
+        assert fragment not in exposed

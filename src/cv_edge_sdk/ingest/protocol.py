@@ -13,8 +13,8 @@ from typing import Protocol, Self, runtime_checkable
 import cv2
 import numpy as np
 
+from cv_edge_sdk.ingest._pipe_utils import describe_source_uri
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
-from cv_edge_sdk.observability.logging import scrub_secrets
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +68,7 @@ def probe_video_stream(
 ) -> tuple[int, int, float]:
     """Probe (width, height, fps) of a file or stream URI with secret scrubbing."""
     raw_uri = str(source_uri)
-    safe_uri = str(scrub_secrets(raw_uri))
+    safe_uri = describe_source_uri(raw_uri)
     cap = cv2.VideoCapture(raw_uri)
     try:
         if not cap.isOpened():
