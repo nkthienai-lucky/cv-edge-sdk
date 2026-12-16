@@ -37,17 +37,37 @@ def is_zero_copy_nvdec_available() -> bool:
 class ZeroCopyNvdecMultiSource:
     """Decode N streams via NVDEC into preallocated CUDA ring buffers (zero host copies).
 
-    Buffer lifetime contract: in NV12-native mode the frames from ``read_batch()`` and the
-    tensor from ``last_packed_nv12`` alias a ring slot. A slot is not reused while any of
-    those tensor objects is still referenced, so queued or in-process batches stay valid;
-    ``ring_slots`` is the initial slot count and the ring grows when every slot is held.
-    ``read_batch()`` never blocks waiting for a consumer. Consumers must:
+    Buffer lifetime contract
+    ------------------------
+    In NV12-native mode the frames from ``read_batch()`` and the tensor from
+    ``last_packed_nv12`` alias a ring slot. ``ring_slots`` is the initial slot count; the ring
+    grows when every slot is pinned, and ``read_batch()`` never blocks waiting for a consumer.
 
-    - drop batches they no longer need (every retained batch retains VRAM);
-    - keep the returned tensor itself alive (or clone) while using a view derived from it,
-      because a derived view alone does not pin the slot;
-    - finish or synchronize their own CUDA work on a frame before dropping it, because
-      only Python references are tracked, not kernels in flight on other streams.
+    A slot is pinned by the *Python tensor objects this class returned*, tracked by weakref.
+    One live object pins its whole slot, i.e. the frames of all cameras in that batch.
+
+    Pins the slot:
+
+    - a frame object from the ``read_batch()`` dict, held directly or inside any container
+      (the dict itself, a tuple, a queue item, a dataclass);
+    - the tensor object returned by ``last_packed_nv12``.
+
+    Does NOT pin the slot, even though it may still point at the slot's memory:
+
+    - views and slices of a frame: ``frame[:h]``, ``frame.view(...)``, ``frame.reshape(...)``,
+      ``frame.unsqueeze(0)``, ``frame.detach()``;
+    - arrays or other aliases built over the frame's memory, such as ``.numpy()`` on a
+      host tensor, or a saved ``data_ptr()``;
+    - CUDA kernels or async copies that are still reading the frame on another stream.
+
+    Once the last pinning object is gone, a later ``read_batch()`` may overwrite all of the
+    above without any error. To keep data safely:
+
+    - to use a view or alias, hold the frame object for at least as long as the view;
+    - to keep pixels beyond the batch, take a copy with ``frame.clone()`` (or
+      ``frame[:h].clone()``), which owns its memory and pins nothing;
+    - before dropping a frame that was read asynchronously on the GPU, finish or
+      synchronize that work.
     """
 
     is_cuda_zero_copy: bool = True

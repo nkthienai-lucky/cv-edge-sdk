@@ -5,7 +5,7 @@ from __future__ import annotations
 import queue
 import sys
 import types
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from unittest.mock import patch
 
@@ -27,6 +27,12 @@ class _Tensor:
 
     def __getitem__(self, item: Any) -> _Tensor:
         return _Tensor(self.arr[item])
+
+    def clone(self) -> _Tensor:
+        return _Tensor(self.arr.copy())
+
+    def numpy(self) -> np.ndarray:
+        return self.arr
 
     def copy_(self, src: _Tensor, **_kw: Any) -> _Tensor:
         np.copyto(self.arr, src.arr)
@@ -161,6 +167,64 @@ def test_held_last_packed_nv12_pins_its_slot(src: ZeroCopyNvdecMultiSource) -> N
     for _ in range(10):
         _read(src)
     assert packed.pixel() == 1
+
+
+@pytest.mark.parametrize(
+    "keep",
+    [
+        lambda frames: frames["c0"],
+        lambda frames: frames,
+        lambda frames: [frames["c0"]],
+        lambda frames: (frames["c0"], frames["c0"][:_H]),
+    ],
+    ids=["frame-object", "frames-dict", "container-of-frame", "view-plus-its-frame"],
+)
+def test_contract_holding_the_returned_frame_object_pins_the_slot(
+    src: ZeroCopyNvdecMultiSource, keep: Callable[[dict[str, _Tensor]], Any]
+) -> None:
+    frames = _read(src)
+    kept = keep(frames)
+    del frames
+    for _ in range(10):
+        _read(src)
+    assert not _slot_is_free(src, 0)
+    del kept
+    assert _slot_is_free(src, 0)
+
+
+@pytest.mark.parametrize(
+    "derive",
+    [lambda fr: fr[:_H], lambda fr: fr[:_H][:8], lambda fr: fr.numpy()],
+    ids=["slice", "slice-of-slice", "numpy"],
+)
+def test_contract_derived_view_alone_does_not_pin_the_slot(
+    src: ZeroCopyNvdecMultiSource, derive: Callable[[_Tensor], Any]
+) -> None:
+    """Documented limit: only the objects handed out are tracked, not aliases of their memory."""
+    frames = _read(src)
+    view = derive(frames["c0"])
+    del frames
+    assert _slot_is_free(src, 0)
+    for _ in range(3):
+        _read(src)
+    arr = view.arr if isinstance(view, _Tensor) else view
+    assert int(arr.flat[0]) != 1, "slot 0 was reused under the unpinned view"
+
+
+def test_contract_clone_is_independent_and_does_not_pin_the_slot(
+    src: ZeroCopyNvdecMultiSource,
+) -> None:
+    frames = _read(src)
+    owned = frames["c0"].clone()
+    del frames
+    assert _slot_is_free(src, 0)
+    for _ in range(10):
+        _read(src)
+    assert owned.pixel() == 1
+
+
+def _slot_is_free(source: ZeroCopyNvdecMultiSource, slot: int) -> bool:
+    return all(ref() is None for ref in source._slot_refs[slot])
 
 
 def test_ring_does_not_grow_for_consumer_that_drops_batches(
