@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import threading
 import time
@@ -14,6 +15,7 @@ import pytest
 
 from cv_edge_sdk.ingest import FFmpegCpuSource, FFmpegNvdecSource, SharedCpuFFmpegMultiSource
 from cv_edge_sdk.observability.errors import AppError
+from cv_edge_sdk.observability.logging import StructuredLogger
 
 _W, _H = 16, 8
 _NV12_BYTES = _W * _H * 3 // 2
@@ -167,3 +169,126 @@ def test_live_source_still_reconnects_after_nonzero_exit(tmp_path: Path, kind: s
             assert read() is not None
     finally:
         src.close()
+
+
+# (input URI, fragments that must not leak, URI as it may appear in error details)
+_SECRET_URIS = [
+    pytest.param(
+        "srt://host:9000?passphrase=hunter2hunter2", ("hunter2",), "srt://host:9000", id="srt-query"
+    ),
+    pytest.param(
+        "rtmp://host/app/sk_live_hunter2", ("hunter2", "sk_live"), "rtmp://host", id="rtmp-path"
+    ),
+    pytest.param(
+        "ftp://admin:hun/ter2@host/x.mp4",
+        ("admin", "hun", "ter2"),
+        "ftp://<redacted>",
+        id="ftp-slash-in-password",
+    ),
+    # scrub_secrets rewrites the token first, so the raw URI must be replaced before scrubbing.
+    pytest.param(
+        "srt://host:9000?token=abc123&passphrase=hunter2hunter2",
+        ("hunter2", "abc123"),
+        "srt://host:9000",
+        id="srt-partially-scrubbable",
+    ),
+]
+
+
+def _stub_echoing(tmp_path: Path, *, frames: int, frame_bytes: int, stderr_line: str) -> str:
+    script = tmp_path / "ffmpeg-stub"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"os.write(1, bytes({frame_bytes}) * {frames})\n"
+        f"sys.stderr.write({stderr_line + chr(10)!r})\n"
+        "sys.exit(1)\n"
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+def _open_with_uri(kind: str, ffmpeg_bin: str, uri: str) -> tuple[Any, Callable[[], Any]]:
+    if kind == "cpu":
+        cpu = _single(ffmpeg_bin, uri)
+        return cpu, cpu.read
+    if kind == "multi":
+        multi = _multi(ffmpeg_bin, ("a.mp4", uri))
+        return multi, multi.read_tick
+    nvdec = FFmpegNvdecSource(uri, ffmpeg_bin=ffmpeg_bin, allow_cpu_fallback=False)
+    with patch("cv_edge_sdk.ingest.ffmpeg_nvdec.probe_video_stream", return_value=(_W, _H, 30.0)):
+        nvdec.open()
+    return nvdec, nvdec.read
+
+
+_FRAME_BYTES = {"cpu": _NV12_BYTES, "multi": _NV12_BYTES * 2, "nvdec": _W * _H * 3}
+
+
+@pytest.mark.parametrize(("uri", "secrets", "shown"), _SECRET_URIS)
+@pytest.mark.parametrize("frames", [0, 3], ids=["at-open", "mid-stream"])
+@pytest.mark.parametrize("kind", ["cpu", "multi", "nvdec"])
+def test_cv_ingest_002_does_not_leak_input_uri_secrets(
+    tmp_path: Path, kind: str, frames: int, uri: str, secrets: tuple[str, ...], shown: str
+) -> None:
+    stub = _stub_echoing(
+        tmp_path,
+        frames=frames,
+        frame_bytes=_FRAME_BYTES[kind],
+        stderr_line=f"Error opening input file {uri}.",
+    )
+    src: Any = None
+    try:
+        with pytest.raises(AppError) as exc_info:
+            src, read = _open_with_uri(kind, stub, uri)
+            for _ in range(4):
+                read()
+    finally:
+        if src is not None:
+            src.close()
+    err = exc_info.value
+    assert err.code_str == "CV_INGEST_002"
+    assert "Error opening input file <input>" in err.message
+    exposed = f"{err} {err.message} {err.details!r}"
+    for fragment in secrets:
+        assert fragment not in exposed
+    if kind != "multi":
+        assert err.details["source_uri"] == shown
+
+
+def test_cv_ingest_002_redacts_urls_ffmpeg_rewrote(tmp_path: Path) -> None:
+    """FFmpeg may print a normalized URL that no longer equals the input string."""
+    stub = _stub_echoing(
+        tmp_path,
+        frames=3,
+        frame_bytes=_NV12_BYTES,
+        stderr_line="Server error on rtmp://host:1935/app/sk_live_hunter2 while reading",
+    )
+    src = _single(stub, "rtmp://host/app/sk_live_hunter2")
+    try:
+        with pytest.raises(AppError) as exc_info:
+            for _ in range(4):
+                src.read()
+    finally:
+        src.close()
+    assert "hunter2" not in exc_info.value.message
+    assert "Server error on <url> while reading" in exc_info.value.message
+
+
+@pytest.mark.parametrize(("uri", "secrets", "shown"), _SECRET_URIS)
+def test_nvdec_fallback_warning_does_not_leak_input_uri_secrets(
+    tmp_path: Path, uri: str, secrets: tuple[str, ...], shown: str
+) -> None:
+    stub = _stub_echoing(
+        tmp_path, frames=0, frame_bytes=1, stderr_line=f"Error opening input file {uri}."
+    )
+    stream = io.StringIO()
+    src = FFmpegNvdecSource(uri, ffmpeg_bin=stub, logger=StructuredLogger("t", stream=stream))
+    with (
+        patch("cv_edge_sdk.ingest.ffmpeg_nvdec.probe_video_stream", return_value=(_W, _H, 30.0)),
+        patch("cv_edge_sdk.ingest.ffmpeg_nvdec.OpenCvVideoSource"),
+    ):
+        src.open()
+    logged = stream.getvalue()
+    assert "CV_INGEST_002" in logged
+    for fragment in secrets:
+        assert fragment not in logged

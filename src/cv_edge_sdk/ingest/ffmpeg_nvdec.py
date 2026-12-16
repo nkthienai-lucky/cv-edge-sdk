@@ -15,11 +15,16 @@ from typing import Literal, Self
 import cv2
 import numpy as np
 
-from cv_edge_sdk.ingest._pipe_utils import decoder_exit_error
+from cv_edge_sdk.ingest._pipe_utils import (
+    decoder_exit_error,
+    describe_source_uri,
+    drain_stderr,
+    format_stderr_tail,
+)
 from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource, is_live_stream_uri
 from cv_edge_sdk.ingest.protocol import VideoFrame, probe_video_stream
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
-from cv_edge_sdk.observability.logging import StructuredLogger, scrub_secrets
+from cv_edge_sdk.observability.logging import StructuredLogger
 
 
 class FFmpegNvdecSource:
@@ -44,7 +49,7 @@ class FFmpegNvdecSource:
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._raw_uri = str(source_uri)
-        self._safe_uri = str(scrub_secrets(self._raw_uri))
+        self._safe_uri = describe_source_uri(self._raw_uri)
         self._cam_id = cam_id
         self._target_size = target_size
         self._ffmpeg_bin = ffmpeg_bin
@@ -122,17 +127,6 @@ class FFmpegNvdecSource:
             cmd.extend(["-vf", f"scale={out_w}:{out_h}"])
         cmd.extend(["-f", "rawvideo", "-pix_fmt", self._output_pix_fmt, "pipe:1"])
         return cmd
-
-    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
-        pipe = proc.stderr
-        if pipe is None:
-            return
-        try:
-            for raw_line in iter(pipe.readline, b""):
-                text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                self._stderr_lines.append(str(scrub_secrets(text)))
-        except ValueError:
-            pass
 
     def _read_exact_into_buf(self) -> bool:
         if self._proc is None or self._proc.stdout is None or self._frame_bytes <= 0:
@@ -283,8 +277,8 @@ class FFmpegNvdecSource:
         )
         self._proc = proc
         self._stderr_thread = threading.Thread(
-            target=self._drain_stderr,
-            args=(proc,),
+            target=drain_stderr,
+            args=(proc.stderr, self._stderr_lines, (self._raw_uri,)),
             daemon=True,
             name="cv-edge-sdk-ffmpeg-stderr",
         )
@@ -374,7 +368,7 @@ class FFmpegNvdecSource:
                     return
             rc = self._proc.poll() if self._proc is not None else None
             self._cleanup_proc()
-            tail = "; ".join(self._stderr_lines)
+            tail = format_stderr_tail(self._stderr_lines)
             nvdec_err = f"FFmpeg NVDEC produced no frames (exit={rc}): {tail}"
         except OSError as exc:
             self._cleanup_proc()

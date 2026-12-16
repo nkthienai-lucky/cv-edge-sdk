@@ -21,13 +21,15 @@ import numpy as np
 from cv_edge_sdk.ingest._pipe_utils import (
     cleanup_subprocess,
     decoder_exit_error,
+    describe_source_uri,
     drain_stderr,
+    format_stderr_tail,
     read_exact_into,
 )
 from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
 from cv_edge_sdk.ingest.protocol import VideoFrame, probe_video_stream, probe_video_stream_batch
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
-from cv_edge_sdk.observability.logging import StructuredLogger, scrub_secrets
+from cv_edge_sdk.observability.logging import StructuredLogger
 
 HwAccelKind = Literal["none", "auto", "vaapi", "qsv"]
 ActiveHwAccelKind = Literal["none", "vaapi", "qsv"]
@@ -153,7 +155,7 @@ class FFmpegCpuSource:
         registry: ErrorRegistry | None = None,
     ) -> None:
         self._raw_uri = str(source_uri)
-        self._safe_uri = str(scrub_secrets(self._raw_uri))
+        self._safe_uri = describe_source_uri(self._raw_uri)
         self._cam_id = cam_id
         self._target_size = target_size
         self._ffmpeg_bin = ffmpeg_bin
@@ -305,7 +307,7 @@ class FFmpegCpuSource:
         self._proc = proc
         self._stderr_thread = threading.Thread(
             target=drain_stderr,
-            args=(proc.stderr, self._stderr_lines),
+            args=(proc.stderr, self._stderr_lines, (self._raw_uri,)),
             daemon=True,
             name="cv-edge-sdk-ffmpeg-cpu-stderr",
         )
@@ -464,7 +466,10 @@ class FFmpegCpuSource:
                     self._logger.warning(
                         f"FFmpeg {hw} decode failed; falling back cleanly to CPU",
                         cam_id=self._cam_id,
-                        context={"exit_code": last_rc, "stderr": "; ".join(self._stderr_lines)},
+                        context={
+                            "exit_code": last_rc,
+                            "stderr": format_stderr_tail(self._stderr_lines),
+                        },
                     )
             if last_os_exc is not None:
                 raise AppError(
@@ -473,7 +478,7 @@ class FFmpegCpuSource:
                     details={"source_uri": self._safe_uri},
                     registry=self._registry,
                 ) from last_os_exc
-            tail = "; ".join(self._stderr_lines)
+            tail = format_stderr_tail(self._stderr_lines)
             raise AppError(
                 "CV_INGEST_002",
                 f"FFmpeg CPU produced no frames (exit={last_rc}): {tail}",
@@ -694,7 +699,7 @@ class SharedCpuFFmpegMultiSource:
         if not source_uris:
             raise ValueError("SharedCpuFFmpegMultiSource requires at least one source_uri")
         self._uris = [str(u) for u in source_uris]
-        self._safe_uris = [str(scrub_secrets(u)) for u in self._uris]
+        self._safe_uris = [describe_source_uri(u) for u in self._uris]
         self._has_live = any(is_live_stream_uri(u) for u in self._uris)
         self._num_cams = len(self._uris)
         self._target_size = target_size
@@ -878,7 +883,7 @@ class SharedCpuFFmpegMultiSource:
         self._proc = proc
         self._stderr_thread = threading.Thread(
             target=drain_stderr,
-            args=(proc.stderr, self._stderr_lines),
+            args=(proc.stderr, self._stderr_lines, self._uris),
             daemon=True,
             name="cv-edge-sdk-ffmpeg-multi-cpu-stderr",
         )
@@ -1002,7 +1007,10 @@ class SharedCpuFFmpegMultiSource:
                 if hw != "none" and self._logger is not None:
                     self._logger.warning(
                         f"SharedCpuFFmpegMultiSource {hw} failed; falling back cleanly to CPU",
-                        context={"exit_code": last_rc, "stderr": "; ".join(self._stderr_lines)},
+                        context={
+                            "exit_code": last_rc,
+                            "stderr": format_stderr_tail(self._stderr_lines),
+                        },
                     )
             if last_os_exc is not None:
                 raise AppError(
@@ -1011,7 +1019,7 @@ class SharedCpuFFmpegMultiSource:
                     details={"num_cams": self._num_cams},
                     registry=self._registry,
                 ) from last_os_exc
-            tail = "; ".join(self._stderr_lines)
+            tail = format_stderr_tail(self._stderr_lines)
             raise AppError(
                 "CV_INGEST_002",
                 f"SharedCpuFFmpegMultiSource produced no frames (exit={last_rc}): {tail}",

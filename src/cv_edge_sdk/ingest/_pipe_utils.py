@@ -2,22 +2,59 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import threading
 from collections import deque
+from collections.abc import Iterable, Sequence
 from typing import IO, Any
 
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 from cv_edge_sdk.observability.logging import scrub_secrets
 
+_URL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
+_HOST_PORT_RE = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?")
 
-def drain_stderr(pipe: IO[bytes] | None, tail: deque[str]) -> None:
-    """Drain subprocess stderr into bounded deque without blocking stdout."""
+
+def describe_source_uri(uri: str) -> str:
+    """Return ``uri`` in a form safe for errors and logs.
+
+    Network URIs are reduced to ``scheme://host[:port]``: userinfo, path and query can all
+    carry credentials (passwords, stream keys, SRT passphrases). If the host cannot be told
+    apart from credentials with certainty, only the scheme is kept.
+    """
+    scheme, sep, rest = uri.partition("://")
+    if not sep:
+        return str(scrub_secrets(uri))
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if "@" in rest:
+        if rest.count("@") != 1 or "@" not in authority:
+            return f"{scheme}://<redacted>"
+        authority = authority.rsplit("@", 1)[1]
+    if not _HOST_PORT_RE.fullmatch(authority):
+        return f"{scheme}://<redacted>"
+    return f"{scheme}://{authority}"
+
+
+def format_stderr_tail(tail: Iterable[str]) -> str:
+    """Join drained stderr lines for an error or log, dropping any URL FFmpeg printed."""
+    return _URL_RE.sub("<url>", str(scrub_secrets("; ".join(tail))))
+
+
+def drain_stderr(pipe: IO[bytes] | None, tail: deque[str], input_uris: Sequence[str] = ()) -> None:
+    """Drain subprocess stderr into bounded deque without blocking stdout.
+
+    ``input_uris`` are replaced with ``<input>`` before scrubbing: scrubbing rewrites parts of
+    a URI, after which it could no longer be matched and its other secrets would survive.
+    """
     if pipe is None:
         return
+    inputs = sorted({u for u in input_uris if u}, key=len, reverse=True)
     try:
         for raw_line in iter(pipe.readline, b""):
             text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            for uri in inputs:
+                text = text.replace(uri, "<input>")
             tail.append(str(scrub_secrets(text)))
     except ValueError:
         pass
@@ -75,10 +112,9 @@ def decoder_exit_error(
         return None
     if stderr_thread is not None:
         stderr_thread.join(timeout=1.0)
-    stderr_tail = str(scrub_secrets("; ".join(tail)))
     return AppError(
         "CV_INGEST_002",
-        f"{label} terminated mid-stream (exit={rc}): {stderr_tail}",
+        f"{label} terminated mid-stream (exit={rc}): {format_stderr_tail(tail)}",
         details={**details, "exit_code": rc},
         registry=registry,
     )
