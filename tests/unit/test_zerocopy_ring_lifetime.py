@@ -6,6 +6,7 @@ import queue
 import sys
 import types
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 
 from cv_edge_sdk.ingest.nvdec_zero_copy import ZeroCopyNvdecMultiSource
+from cv_edge_sdk.observability.errors import AppError
 
 _W, _H = 64, 48
 
@@ -76,6 +78,12 @@ class _Decoder:
 
 @pytest.fixture
 def src() -> Iterator[ZeroCopyNvdecMultiSource]:
+    with _source() as source:
+        yield source
+
+
+@contextmanager
+def _source(n_cams: int = 2, **kwargs: Any) -> Iterator[ZeroCopyNvdecMultiSource]:
     fake_torch = types.ModuleType("torch")
     fake_torch.uint8 = "uint8"  # type: ignore[attr-defined]
     fake_torch.zeros = lambda *_a, **_k: _Tensor(np.zeros(1))  # type: ignore[attr-defined]
@@ -99,10 +107,11 @@ def src() -> Iterator[ZeroCopyNvdecMultiSource]:
         ),
     ):
         source = ZeroCopyNvdecMultiSource(
-            [("c0", "a.mp4"), ("c1", "b.mp4")],
+            [(f"c{i}", f"{i}.mp4") for i in range(n_cams)],
             target_width=_W,
             target_height=_H,
             ring_slots=3,
+            **kwargs,
         )
         try:
             yield source
@@ -254,3 +263,68 @@ def test_ring_growth_is_bounded_by_batches_actually_held(
         blocked_on_put = _read(src)
     assert len(src._ring_nv12) == 4
     assert len(src._slot_events) == 4
+
+
+def test_max_ring_slots_raises_registry_error_instead_of_growing() -> None:
+    with _source(max_ring_slots=5) as source:
+        held = [_read(source) for _ in range(5)]
+        with pytest.raises(AppError) as exc_info:
+            source.read_batch()
+        err = exc_info.value
+        assert err.code_str == "CV_VRAM_001"
+        assert "max_ring_slots=5" in err.message
+        assert err.details == {"max_ring_slots": 5, "num_cams": 2}
+        assert len(source._ring_nv12) == 5
+        assert [_pixels(b)["c0"] for b in held] == [1, 2, 3, 4, 5]
+
+        # The check runs before decoding: once a batch is released, reading resumes in order.
+        held.pop(0)
+        assert _pixels(_read(source)) == {"c0": 6, "c1": 6}
+        assert len(source._ring_nv12) == 5
+
+
+def test_max_ring_slots_below_ring_slots_is_rejected() -> None:
+    with pytest.raises(ValueError, match="max_ring_slots"), _source(max_ring_slots=2):
+        pass
+
+
+@pytest.mark.parametrize("n_cams", [1, 2, 32])
+def test_default_max_ring_slots_scales_with_camera_count(n_cams: int) -> None:
+    cap = 3 + n_cams + 8
+    with _source(n_cams) as source:
+        held = [_read(source) for _ in range(cap)]
+        with pytest.raises(AppError, match="CV_VRAM_001"):
+            source.read_batch()
+        assert len(source._ring_nv12) == len(held) == cap
+
+
+def test_default_max_ring_slots_fits_32_staggered_cameras_with_pipeline_in_flight() -> None:
+    """Worst case around the smart-traffic pipeline, plus a latest-frame-per-camera cache.
+
+    Each batch carries one camera (fully staggered), so every cached frame pins a different
+    slot. On top of that: queue of 2, one batch blocked on put, one in processing, and one
+    pending plus one running Re-ID job.
+    """
+    n_cams = 32
+    with _source(n_cams) as source:
+        latest: dict[str, _Tensor] = {}
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=2)
+        reid_pending: dict[str, Any] | None = None
+        reid_running: dict[str, Any] | None = None
+        processing: dict[str, Any] | None = None
+        peak = 0
+        for i in range(240):
+            res = source.read_batch(clone_cids={f"c{i % n_cams}"})
+            assert res is not None
+            blocked_on_put: dict[str, Any] = res[0]
+            del res
+            if q.full():
+                reid_running, reid_pending = reid_pending, processing
+                processing = q.get_nowait()
+                latest.update({c: f for c, f in processing.items() if f is not None})
+            q.put_nowait(blocked_on_put)
+            del blocked_on_put
+            peak = max(peak, len(source._ring_nv12))
+        assert len(latest) == n_cams
+        assert reid_running is not None
+        assert n_cams <= peak <= 3 + n_cams + 8

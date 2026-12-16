@@ -17,7 +17,11 @@ from typing import Any
 
 from cv_edge_sdk.inference.nv12_triton import nv12_resize_gpu, nv12_to_rgb_chw
 from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
+from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import StructuredLogger
+
+# Slots allowed beyond ``ring_slots + num_cams`` by default; see ``max_ring_slots``.
+_DEFAULT_RING_HEADROOM = 8
 
 
 def is_zero_copy_nvdec_available() -> bool:
@@ -68,6 +72,20 @@ class ZeroCopyNvdecMultiSource:
       ``frame[:h].clone()``), which owns its memory and pins nothing;
     - before dropping a frame that was read asynchronously on the GPU, finish or
       synchronize that work.
+
+    Growth limit
+    ------------
+    ``max_ring_slots`` caps the ring. When every slot is pinned and the cap is reached,
+    ``read_batch()`` raises ``AppError`` ``CV_VRAM_001`` before decoding anything; it can be
+    called again after the consumer releases a batch. A slot holds
+    ``num_cams * height * 3 // 2 * width`` bytes.
+
+    The default is ``ring_slots + num_cams + 8``: one slot per camera, because a consumer
+    caching the latest frame of each camera can pin that many different slots when cameras
+    are staggered across batches, plus 8 for whole batches in flight (a queue of 2, one
+    blocked on put, one in processing, a pending and a running async job, one being
+    decoded). It is a guard against consumers that never release, not a VRAM budget; pass
+    a lower value to enforce one.
     """
 
     is_cuda_zero_copy: bool = True
@@ -82,6 +100,7 @@ class ZeroCopyNvdecMultiSource:
         device_id: int = 0,
         buffer_size: int = 2,
         ring_slots: int = 3,
+        max_ring_slots: int | None = None,
         rtsp_reconnect_max_attempts: int = 5,
         rtsp_reconnect_backoff_sec: float = 0.5,
         max_rtsp_backoff_sec: float = 10.0,
@@ -108,6 +127,16 @@ class ZeroCopyNvdecMultiSource:
         self._device_id = int(device_id)
         self._buffer_size = max(2, int(buffer_size))
         self._ring_slots = max(2, int(ring_slots))
+        self._max_ring_slots = (
+            self._ring_slots + len(self._cam_ids) + _DEFAULT_RING_HEADROOM
+            if max_ring_slots is None
+            else int(max_ring_slots)
+        )
+        if self._max_ring_slots < self._ring_slots:
+            raise ValueError(
+                f"max_ring_slots ({self._max_ring_slots}) must be >= ring_slots "
+                f"({self._ring_slots})"
+            )
         self._max_rtsp_reconnects = max(0, int(rtsp_reconnect_max_attempts))
         self._base_rtsp_backoff_sec = max(0.05, float(rtsp_reconnect_backoff_sec))
         self._max_rtsp_backoff_sec = max(self._base_rtsp_backoff_sec, float(max_rtsp_backoff_sec))
@@ -206,6 +235,14 @@ class ZeroCopyNvdecMultiSource:
                 if not refs:
                     self._slot_idx = (slot + 1) % n_slots
                     return slot
+        if n_slots >= self._max_ring_slots:
+            raise AppError(
+                "CV_VRAM_001",
+                f"NVDEC ring exhausted: all slots are still referenced by the consumer "
+                f"(max_ring_slots={self._max_ring_slots}). Release or clone() retained frames, "
+                f"or raise max_ring_slots.",
+                details={"max_ring_slots": self._max_ring_slots, "num_cams": len(self._cam_ids)},
+            )
         # Allocate on the decode stream so the caching allocator orders reuse against it.
         with self._torch.cuda.stream(self._decode_stream):
             buf = self._alloc_slot_buffer()
