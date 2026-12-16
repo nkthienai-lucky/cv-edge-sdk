@@ -23,8 +23,13 @@ def test_reid_and_tracking_imports_are_lazy_regarding_cv2_and_rust() -> None:
         "forbidden = {'cv2', 'torch', 'onnxruntime', 'cv_edge_sdk_rs'}\n"
         "loaded = sorted(forbidden.intersection(sys.modules))\n"
         "assert not loaded, f'Unexpected eager imports: {loaded}'\n"
+        "import importlib.util\n"
+        "has_rs = importlib.util.find_spec('cv_edge_sdk_rs') is not None\n"
         "from cv_edge_sdk.tracking.tracker import RustMultiCamEngine\n"
-        "assert RustMultiCamEngine is not None\n"
+        "if has_rs:\n"
+        "    assert RustMultiCamEngine is not None\n"
+        "else:\n"
+        "    assert RustMultiCamEngine is None\n"
         "assert cv_edge_sdk.__version__ == '0.6.1'\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
