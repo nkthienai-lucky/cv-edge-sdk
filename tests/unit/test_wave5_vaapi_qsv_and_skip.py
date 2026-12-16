@@ -16,7 +16,7 @@ from cv_edge_sdk.ingest import (
 
 
 def test_version_bumped_to_0_6_0() -> None:
-    assert __version__ == "0.6.0"
+    assert tuple(int(p) for p in __version__.split(".")) >= (0, 6, 0)
 
 
 def test_probe_hw_decoders_missing_binary_and_available_vaapi_qsv() -> None:

@@ -7,8 +7,6 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from cv_edge_sdk.inference.nv12_triton import nv12_roi_crop_norm_gpu, nv12_to_rgb_chw
-
 _LAPLACIAN_KERNELS: dict[Any, Any] = {}
 _RGB_LUMA_WEIGHTS: dict[Any, Any] = {}
 _REID_STREAMS: dict[Any, Any] = {}
@@ -74,6 +72,8 @@ def _get_laplacian_kernel(torch_mod: Any, device: Any) -> Any:
 
 def _frame_to_chw_f32(torch_mod: Any, frame: Any) -> Any:
     if frame.ndim == 2:
+        from cv_edge_sdk.inference.nv12_triton import nv12_to_rgb_chw
+
         return nv12_to_rgb_chw(frame, scale=1.0, dtype=torch_mod.float32)
     if frame.ndim == 3 and frame.shape[0] == 3:
         return frame.to(dtype=torch_mod.float32)
@@ -238,6 +238,8 @@ def extract_reid_batch_gpu(
 
         if total_rois == 0:
             return []
+
+        from cv_edge_sdk.inference.nv12_triton import nv12_roi_crop_norm_gpu
 
         device = dev0
         if nv12_frames and not rgb_frames:

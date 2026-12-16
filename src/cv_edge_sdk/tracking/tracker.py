@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,12 +33,29 @@ from cv_edge_sdk.tracking.types import (
     validate_detections,
 )
 
-try:
-    from cv_edge_sdk_rs import RustMultiCamEngine as _RustMultiCamEngine
-except ImportError:  # pragma: no cover - optional compiled Rust extension
-    _RustMultiCamEngine = None
+if TYPE_CHECKING:
+    from cv_edge_sdk_rs import RustMultiCamEngine as RustMultiCamEngine
 
-RustMultiCamEngine: Any = _RustMultiCamEngine
+_UNRESOLVED_RUST_ENGINE = object()
+_rust_multicam_engine_cache: Any = _UNRESOLVED_RUST_ENGINE
+
+
+def _load_rust_multicam_engine() -> Any:
+    global _rust_multicam_engine_cache
+    if _rust_multicam_engine_cache is _UNRESOLVED_RUST_ENGINE:
+        try:
+            from cv_edge_sdk_rs import RustMultiCamEngine as _RustMultiCamEngine
+        except ImportError:  # pragma: no cover - optional compiled Rust extension
+            _rust_multicam_engine_cache = None
+        else:
+            _rust_multicam_engine_cache = _RustMultiCamEngine
+    return _rust_multicam_engine_cache
+
+
+def __getattr__(name: str) -> Any:
+    if name == "RustMultiCamEngine":
+        return _load_rust_multicam_engine()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class UnifiedTrackerConfig(BaseModel):

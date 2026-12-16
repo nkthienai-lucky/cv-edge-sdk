@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Literal
+from collections.abc import Callable, Sequence
+from typing import Any, Literal
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-try:
-    from cv_edge_sdk_rs import solve_lsap as _rust_solve_lsap
-except ImportError:  # pragma: no cover - optional compiled Rust extension
-    _rust_solve_lsap = None
+_UNRESOLVED = object()
+_rust_solve_lsap_cache: Any = _UNRESOLVED
+
+
+def _get_rust_solve_lsap() -> Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]] | None:
+    """Lazily import optional Rust LSAP solver only when linear_match is called."""
+    global _rust_solve_lsap_cache
+    if _rust_solve_lsap_cache is _UNRESOLVED:
+        try:
+            from cv_edge_sdk_rs import solve_lsap as _rust_solve_lsap
+        except ImportError:  # pragma: no cover - optional compiled Rust extension
+            _rust_solve_lsap_cache = None
+        else:
+            _rust_solve_lsap_cache = _rust_solve_lsap
+    return _rust_solve_lsap_cache  # type: ignore[no-any-return]
+
 
 _LARGE_SIDE_THRESHOLD = 1e150
 
@@ -135,8 +147,9 @@ def linear_match(cost_matrix: np.ndarray, max_cost: float = 1.0) -> list[tuple[i
     cost = np.ascontiguousarray(cost_matrix, dtype=np.float64)
     if cost.ndim != 2 or cost.shape[0] == 0 or cost.shape[1] == 0:
         return []
-    if _rust_solve_lsap is not None:
-        row_ind, col_ind = _rust_solve_lsap(cost)
+    rust_solve_lsap = _get_rust_solve_lsap()
+    if rust_solve_lsap is not None:
+        row_ind, col_ind = rust_solve_lsap(cost)
     else:
         row_ind, col_ind = linear_sum_assignment(cost)
     matches: list[tuple[int, int]] = []
