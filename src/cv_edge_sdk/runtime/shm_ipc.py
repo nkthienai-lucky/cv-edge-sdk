@@ -13,6 +13,14 @@ from typing import Any, Self
 
 import numpy as np
 
+_orjson: Any = None
+try:
+    import orjson as _orjson_mod  # type: ignore[import-not-found]
+
+    _orjson = _orjson_mod
+except ImportError:
+    _orjson = None
+
 _HEAD_FORMAT = "<QIIId4x"
 _META_FORMAT = "<IIId4x"
 _HEAD_SIZE = struct.calcsize(_HEAD_FORMAT)  # 32 bytes
@@ -165,9 +173,66 @@ class ShmLatestSlot:
         arr = np.frombuffer(raw, dtype=dt).reshape(shape).copy()
         return seq, arr, ts_sec
 
+    def read_array_into(
+        self,
+        out: np.ndarray,
+        *,
+        after_seq: int = 0,
+        max_retries: int = 8,
+    ) -> tuple[int, float] | None:
+        """Read latest NumPy payload directly into a preallocated contiguous writable buffer.
+
+        If ``max_retries`` torn reads occur and ``None`` is returned, ``out`` may contain
+        partially overwritten bytes from a retry attempt.
+        """
+        if out.dtype.hasobject:
+            raise ValueError("out array must not have object dtype")
+        if not out.flags.c_contiguous or not out.flags.writeable:
+            raise ValueError("out array must be C-contiguous and writeable")
+        buf = self._ensure_open()
+        after_raw = int(after_seq) * 2
+        expected_bytes = int(out.nbytes)
+        mv_out = memoryview(out).cast("B") if expected_bytes > 0 else None
+        for _ in range(max(1, int(max_retries))):
+            seq1 = int(struct.unpack_from(_SEQ_ONLY_FORMAT, buf, 0)[0])
+            if seq1 == 0 or seq1 <= after_raw:
+                return None
+            if (seq1 & 1) == 1:
+                continue
+            active_buf, payload_len, _meta_len, ts_sec = struct.unpack_from(
+                _META_FORMAT, buf, _META_OFFSET
+            )
+            if active_buf not in (0, 1) or payload_len > self._slot_bytes:
+                continue
+            if payload_len != expected_bytes:
+                seq2_check = int(struct.unpack_from(_SEQ_ONLY_FORMAT, buf, 0)[0])
+                if seq1 != seq2_check:
+                    continue
+                raise ValueError(
+                    f"SHM payload length {payload_len}B != expected {expected_bytes}B "
+                    f"for shape={out.shape} dtype={out.dtype}"
+                )
+            if payload_len > 0 and mv_out is not None:
+                src_off = _HEAD_SIZE + active_buf * self._slot_bytes
+                mv_out[:] = buf[src_off : src_off + payload_len]
+            seq2 = int(struct.unpack_from(_SEQ_ONLY_FORMAT, buf, 0)[0])
+            if seq1 == seq2:
+                return seq1 // 2, float(ts_sec)
+        return None
+
     def write_json(self, payload: Mapping[str, Any], *, ts_sec: float | None = None) -> int:
         """Serialize mapping as compact UTF-8 JSON into SHM slot."""
-        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if _orjson is not None:
+            try:
+                raw = _orjson.dumps(payload)
+            except TypeError:
+                raw = json.dumps(
+                    payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+                ).encode("utf-8")
+        else:
+            raw = json.dumps(
+                payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            ).encode("utf-8")
         return self.write_bytes(raw, ts_sec=ts_sec)
 
     def read_json(
@@ -181,7 +246,7 @@ class ShmLatestSlot:
         if res is None:
             return None
         seq, raw, ts_sec = res
-        obj = json.loads(raw.decode("utf-8"))
+        obj = _orjson.loads(raw) if _orjson is not None else json.loads(raw.decode("utf-8"))
         if not isinstance(obj, dict):
             raise ValueError(f"Expected JSON object in SHM slot, got {type(obj).__name__}")
         return seq, obj, ts_sec

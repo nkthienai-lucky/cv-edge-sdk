@@ -25,6 +25,7 @@ class LazyQualityGateConfig(BaseModel):
     viewpoint_shift_deg: float = Field(default=25.0, ge=0.0)
     aspect_shift_ratio: float = Field(default=0.30, ge=0.0)
     refresh_interval_frames: int = Field(default=12, ge=1)
+    sharpness_max_side: int | None = Field(default=96, gt=1)
     exit_rois: list[tuple[str, list[tuple[float, float]]]] = Field(default_factory=list)
 
 
@@ -161,8 +162,9 @@ def compute_crop_sharpness(
     box_xyxy: tuple[float, float, float, float],
     *,
     sharpness_ref: float | None = None,
+    max_side: int | None = 96,
 ) -> float:
-    """Lazily import cv2 and return raw or normalized Laplacian variance sharpness."""
+    """Lazily import cv2 and return raw or normalized Y-luma CV_16S Laplacian sharpness."""
     import math
 
     import cv2
@@ -174,11 +176,30 @@ def compute_crop_sharpness(
     y1 = max(0, min(fh, math.floor(box_xyxy[1])))
     x2 = max(0, min(fw, math.ceil(box_xyxy[2])))
     y2 = max(0, min(fh, math.ceil(box_xyxy[3])))
-    if (x2 - x1) < 2 or (y2 - y1) < 2:
+    cw = x2 - x1
+    ch = y2 - y1
+    if cw < 2 or ch < 2:
         return 0.0
     crop = frame_bgr[y1:y2, x1:x2]
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-    var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if max_side is not None and max_side > 0:
+        cur_max = max(cw, ch)
+        if cur_max > max_side:
+            scale = float(max_side) / float(cur_max)
+            nw = max(2, int(round(cw * scale)))
+            nh = max(2, int(round(ch * scale)))
+            gray = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA)
+    if gray.dtype == np.uint8:
+        ddepth = cv2.CV_16S
+    elif gray.dtype == np.float32:
+        ddepth = cv2.CV_32F
+    else:
+        gray = gray.astype(np.float64, copy=False)
+        ddepth = cv2.CV_64F
+    lap = cv2.Laplacian(gray, ddepth)
+    _, stddev = cv2.meanStdDev(lap)
+    s0 = float(stddev[0, 0])
+    var = s0 * s0
     if not math.isfinite(var) or var <= 0.0:
         return 0.0
     if sharpness_ref is not None:
@@ -186,7 +207,12 @@ def compute_crop_sharpness(
     return var
 
 
-def _crop_sharpness(frame_bgr: np.ndarray, box: tuple[float, float, float, float]) -> float:
+def _crop_sharpness(
+    frame_bgr: np.ndarray,
+    box: tuple[float, float, float, float],
+    *,
+    max_side: int | None = 96,
+) -> float:
     fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
     x1 = max(0, min(fw, int(round(box[0]))))
     y1 = max(0, min(fh, int(round(box[1]))))
@@ -194,7 +220,11 @@ def _crop_sharpness(frame_bgr: np.ndarray, box: tuple[float, float, float, float
     y2 = max(0, min(fh, int(round(box[3]))))
     if (x2 - x1) < 4 or (y2 - y1) < 4:
         return 0.0
-    return compute_crop_sharpness(frame_bgr, (float(x1), float(y1), float(x2), float(y2)))
+    return compute_crop_sharpness(
+        frame_bgr,
+        (float(x1), float(y1), float(x2), float(y2)),
+        max_side=max_side,
+    )
 
 
 class LazyQualityGate:
@@ -333,36 +363,57 @@ class LazyQualityGate:
                 continue
 
             track_id, class_label, box = items[idx]
-            sharpness = (
-                float(sharpness_overrides[track_id])
-                if sharpness_overrides is not None and track_id in sharpness_overrides
-                else _crop_sharpness(frame_bgr, box)
-            )
-            if sharpness < cfg.min_sharpness:
-                continue
-
             area = float(area_arr[idx])
             w = float(w_arr[idx])
             h = float(h_arr[idx])
             x1, _, x2, y2 = box
             area_ref = cfg.area_ref_by_class.get(class_label, cfg.default_area_ref)
             area_score = min(1.0, area / max(1.0, area_ref))
-            sharp_score = min(1.0, sharpness / max(1.0, cfg.min_sharpness * 4.0))
             vis_score = 0.5 * (part_vis[0] + part_vis[1])
             occ_penalty = max(0.0, 1.0 - max_iou)
+            aspect = w / max(1e-6, h)
+            state = self._states.get(track_id)
+
+            roi_id: str | None = None
+            if cfg.exit_rois:
+                foot = (0.5 * (x1 + x2), y2)
+                for rid, poly in cfg.exit_rois:
+                    if _point_in_poly(foot, poly):
+                        roi_id = rid
+                        break
+
+            # Evaluate cheap triggers before paying crop + Laplacian cost.
+            if state is not None and roi_id is None:
+                aspect_triggered = (
+                    abs(aspect - state.last_aspect) / max(1e-6, state.last_aspect)
+                    >= cfg.aspect_shift_ratio
+                )
+                refresh_triggered = (
+                    frame_idx - state.last_frame_idx
+                ) >= cfg.refresh_interval_frames
+                max_possible_quality = float(
+                    0.35 * area_score + 0.30 * 1.0 + 0.25 * vis_score + 0.10 * occ_penalty
+                )
+                if (
+                    not aspect_triggered
+                    and not refresh_triggered
+                    and max_possible_quality < state.best_quality + 0.08
+                ):
+                    continue
+
+            sharpness = (
+                float(sharpness_overrides[track_id])
+                if sharpness_overrides is not None and track_id in sharpness_overrides
+                else _crop_sharpness(frame_bgr, box, max_side=cfg.sharpness_max_side)
+            )
+            if sharpness < cfg.min_sharpness:
+                continue
+
+            sharp_score = min(1.0, sharpness / max(1.0, cfg.min_sharpness * 4.0))
             quality = float(
                 0.35 * area_score + 0.30 * sharp_score + 0.25 * vis_score + 0.10 * occ_penalty
             )
 
-            foot = (0.5 * (x1 + x2), y2)
-            roi_id: str | None = None
-            for rid, poly in cfg.exit_rois:
-                if _point_in_poly(foot, poly):
-                    roi_id = rid
-                    break
-
-            aspect = w / max(1e-6, h)
-            state = self._states.get(track_id)
             reason: str | None = None
             if state is None:
                 reason = "initial"
