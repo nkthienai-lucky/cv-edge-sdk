@@ -1,0 +1,330 @@
+"""CPU-only regression tests: NVDEC ring slots must not be overwritten while still held."""
+
+from __future__ import annotations
+
+import queue
+import sys
+import types
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from cv_edge_sdk.ingest.nvdec_zero_copy import ZeroCopyNvdecMultiSource
+from cv_edge_sdk.observability.errors import AppError
+
+_W, _H = 64, 48
+
+
+class _Tensor:
+    """NumPy-backed tensor stub: indexing returns a new object aliasing the same memory."""
+
+    def __init__(self, arr: np.ndarray) -> None:
+        self.arr = arr
+        self.ndim = arr.ndim
+        self.shape = arr.shape
+
+    def __getitem__(self, item: Any) -> _Tensor:
+        return _Tensor(self.arr[item])
+
+    def clone(self) -> _Tensor:
+        return _Tensor(self.arr.copy())
+
+    def numpy(self) -> np.ndarray:
+        return self.arr
+
+    def copy_(self, src: _Tensor, **_kw: Any) -> _Tensor:
+        np.copyto(self.arr, src.arr)
+        return self
+
+    def pixel(self) -> int:
+        lo, hi = int(self.arr.min()), int(self.arr.max())
+        assert lo == hi, f"torn frame: {lo}..{hi}"
+        return lo
+
+
+class _Stream:
+    def __enter__(self) -> _Stream:
+        return self
+
+    def __exit__(self, *_a: object) -> None:
+        return None
+
+
+class _Event:
+    def record(self, _stream: Any = None) -> None:
+        return None
+
+
+class _Decoder:
+    """Emits NV12 frames whose every byte equals the 1-based frame number."""
+
+    def __init__(self, _uri: str, **_kw: Any) -> None:
+        self.n = 0
+
+    def get_stream_metadata(self) -> Any:
+        return types.SimpleNamespace(average_fps=30.0, num_frames=250, width=_W, height=_H)
+
+    def get_batch_frames(self, _n: int) -> list[_Tensor]:
+        self.n += 1
+        return [_Tensor(np.full((_H * 3 // 2, _W), self.n, dtype=np.uint8))]
+
+    def end(self) -> None:
+        return None
+
+
+@pytest.fixture
+def src() -> Iterator[ZeroCopyNvdecMultiSource]:
+    with _source() as source:
+        yield source
+
+
+@contextmanager
+def _source(n_cams: int = 2, **kwargs: Any) -> Iterator[ZeroCopyNvdecMultiSource]:
+    fake_torch = types.ModuleType("torch")
+    fake_torch.uint8 = "uint8"  # type: ignore[attr-defined]
+    fake_torch.zeros = lambda *_a, **_k: _Tensor(np.zeros(1))  # type: ignore[attr-defined]
+    fake_torch.empty = lambda shape, **_k: _Tensor(np.zeros(shape, dtype=np.uint8))  # type: ignore[attr-defined]
+    fake_torch.from_dlpack = lambda item: item  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        init=lambda: None,
+        set_device=lambda _d: None,
+        Stream=lambda device=0: _Stream(),
+        stream=lambda s: s,
+        Event=_Event,
+    )
+    fake_nvc = types.ModuleType("PyNvVideoCodec")
+    fake_nvc.OutputColorType = types.SimpleNamespace(NATIVE="NATIVE", RGBP="RGBP")  # type: ignore[attr-defined]
+    fake_nvc.ThreadedDecoder = _Decoder  # type: ignore[attr-defined]
+    with (
+        patch.dict(sys.modules, {"torch": fake_torch, "PyNvVideoCodec": fake_nvc}),
+        patch(
+            "cv_edge_sdk.ingest.nvdec_zero_copy.importlib.util.find_spec",
+            return_value=object(),
+        ),
+    ):
+        source = ZeroCopyNvdecMultiSource(
+            [(f"c{i}", f"{i}.mp4") for i in range(n_cams)],
+            target_width=_W,
+            target_height=_H,
+            ring_slots=3,
+            **kwargs,
+        )
+        try:
+            yield source
+        finally:
+            source.close()
+
+
+def _read(source: ZeroCopyNvdecMultiSource) -> dict[str, _Tensor]:
+    res = source.read_batch()
+    assert res is not None
+    frames: dict[str, _Tensor] = res[0]
+    return frames
+
+
+def _pixels(frames: dict[str, _Tensor]) -> dict[str, int]:
+    return {cid: fr.pixel() for cid, fr in frames.items()}
+
+
+def test_blocking_queue_of_two_does_not_overwrite_batch_in_processing(
+    src: ZeroCopyNvdecMultiSource,
+) -> None:
+    q: queue.Queue[dict[str, _Tensor]] = queue.Queue(maxsize=2)
+    q.put_nowait(_read(src))
+    processing = q.get_nowait()
+    q.put_nowait(_read(src))
+    q.put_nowait(_read(src))
+    assert q.full()
+    blocked_on_put = _read(src)
+
+    assert _pixels(processing) == {"c0": 1, "c1": 1}
+    assert _pixels(q.get_nowait()) == {"c0": 2, "c1": 2}
+    assert _pixels(q.get_nowait()) == {"c0": 3, "c1": 3}
+    assert _pixels(blocked_on_put) == {"c0": 4, "c1": 4}
+
+
+def test_drop_oldest_producer_lapping_the_ring_does_not_overwrite_held_batch(
+    src: ZeroCopyNvdecMultiSource,
+) -> None:
+    processing = _read(src)
+    q: queue.Queue[dict[str, _Tensor]] = queue.Queue(maxsize=1)
+    for _ in range(20):
+        item = _read(src)
+        if q.full():
+            q.get_nowait()
+        q.put_nowait(item)
+        del item
+        assert _pixels(processing) == {"c0": 1, "c1": 1}
+    assert _pixels(q.get_nowait()) == {"c0": 21, "c1": 21}
+
+
+def test_single_held_camera_frame_pins_its_slot(src: ZeroCopyNvdecMultiSource) -> None:
+    held = _read(src)["c1"]
+    for _ in range(10):
+        _read(src)
+    assert held.pixel() == 1
+
+
+def test_held_last_packed_nv12_pins_its_slot(src: ZeroCopyNvdecMultiSource) -> None:
+    _read(src)
+    packed = src.last_packed_nv12
+    assert packed is not None
+    for _ in range(10):
+        _read(src)
+    assert packed.pixel() == 1
+
+
+@pytest.mark.parametrize(
+    "keep",
+    [
+        lambda frames: frames["c0"],
+        lambda frames: frames,
+        lambda frames: [frames["c0"]],
+        lambda frames: (frames["c0"], frames["c0"][:_H]),
+    ],
+    ids=["frame-object", "frames-dict", "container-of-frame", "view-plus-its-frame"],
+)
+def test_contract_holding_the_returned_frame_object_pins_the_slot(
+    src: ZeroCopyNvdecMultiSource, keep: Callable[[dict[str, _Tensor]], Any]
+) -> None:
+    frames = _read(src)
+    kept = keep(frames)
+    del frames
+    for _ in range(10):
+        _read(src)
+    assert not _slot_is_free(src, 0)
+    del kept
+    assert _slot_is_free(src, 0)
+
+
+@pytest.mark.parametrize(
+    "derive",
+    [lambda fr: fr[:_H], lambda fr: fr[:_H][:8], lambda fr: fr.numpy()],
+    ids=["slice", "slice-of-slice", "numpy"],
+)
+def test_contract_derived_view_alone_does_not_pin_the_slot(
+    src: ZeroCopyNvdecMultiSource, derive: Callable[[_Tensor], Any]
+) -> None:
+    """Documented limit: only the objects handed out are tracked, not aliases of their memory."""
+    frames = _read(src)
+    view = derive(frames["c0"])
+    del frames
+    assert _slot_is_free(src, 0)
+    for _ in range(3):
+        _read(src)
+    arr = view.arr if isinstance(view, _Tensor) else view
+    assert int(arr.flat[0]) != 1, "slot 0 was reused under the unpinned view"
+
+
+def test_contract_clone_is_independent_and_does_not_pin_the_slot(
+    src: ZeroCopyNvdecMultiSource,
+) -> None:
+    frames = _read(src)
+    owned = frames["c0"].clone()
+    del frames
+    assert _slot_is_free(src, 0)
+    for _ in range(10):
+        _read(src)
+    assert owned.pixel() == 1
+
+
+def _slot_is_free(source: ZeroCopyNvdecMultiSource, slot: int) -> bool:
+    return all(ref() is None for ref in source._slot_refs[slot])
+
+
+def test_ring_does_not_grow_for_consumer_that_drops_batches(
+    src: ZeroCopyNvdecMultiSource,
+) -> None:
+    res: Any = None
+    for _ in range(50):
+        res = src.read_batch()
+    assert res is not None
+    assert len(src._ring_nv12) == 3
+
+
+def test_ring_growth_is_bounded_by_batches_actually_held(
+    src: ZeroCopyNvdecMultiSource,
+) -> None:
+    # Steady state of a blocking maxsize=2 pipeline: 1 processing + 2 queued + 1 being produced.
+    q: queue.Queue[dict[str, _Tensor]] = queue.Queue(maxsize=2)
+    q.put_nowait(_read(src))
+    q.put_nowait(_read(src))
+    processing = q.get_nowait()
+    q.put_nowait(_read(src))
+    blocked_on_put = _read(src)
+    for expected in range(1, 101):
+        assert _pixels(processing) == {"c0": expected, "c1": expected}
+        processing = q.get_nowait()
+        q.put_nowait(blocked_on_put)
+        blocked_on_put = _read(src)
+    assert len(src._ring_nv12) == 4
+    assert len(src._slot_events) == 4
+
+
+def test_max_ring_slots_raises_registry_error_instead_of_growing() -> None:
+    with _source(max_ring_slots=5) as source:
+        held = [_read(source) for _ in range(5)]
+        with pytest.raises(AppError) as exc_info:
+            source.read_batch()
+        err = exc_info.value
+        assert err.code_str == "CV_VRAM_001"
+        assert "max_ring_slots=5" in err.message
+        assert err.details == {"max_ring_slots": 5, "num_cams": 2}
+        assert len(source._ring_nv12) == 5
+        assert [_pixels(b)["c0"] for b in held] == [1, 2, 3, 4, 5]
+
+        # The check runs before decoding: once a batch is released, reading resumes in order.
+        held.pop(0)
+        assert _pixels(_read(source)) == {"c0": 6, "c1": 6}
+        assert len(source._ring_nv12) == 5
+
+
+def test_max_ring_slots_below_ring_slots_is_rejected() -> None:
+    with pytest.raises(ValueError, match="max_ring_slots"), _source(max_ring_slots=2):
+        pass
+
+
+@pytest.mark.parametrize("n_cams", [1, 2, 32])
+def test_default_max_ring_slots_scales_with_camera_count(n_cams: int) -> None:
+    cap = 3 + n_cams + 8
+    with _source(n_cams) as source:
+        held = [_read(source) for _ in range(cap)]
+        with pytest.raises(AppError, match="CV_VRAM_001"):
+            source.read_batch()
+        assert len(source._ring_nv12) == len(held) == cap
+
+
+def test_default_max_ring_slots_fits_32_staggered_cameras_with_pipeline_in_flight() -> None:
+    """Worst case around the smart-traffic pipeline, plus a latest-frame-per-camera cache.
+
+    Each batch carries one camera (fully staggered), so every cached frame pins a different
+    slot. On top of that: queue of 2, one batch blocked on put, one in processing, and one
+    pending plus one running Re-ID job.
+    """
+    n_cams = 32
+    with _source(n_cams) as source:
+        latest: dict[str, _Tensor] = {}
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=2)
+        reid_pending: dict[str, Any] | None = None
+        reid_running: dict[str, Any] | None = None
+        processing: dict[str, Any] | None = None
+        peak = 0
+        for i in range(240):
+            res = source.read_batch(clone_cids={f"c{i % n_cams}"})
+            assert res is not None
+            blocked_on_put: dict[str, Any] = res[0]
+            del res
+            if q.full():
+                reid_running, reid_pending = reid_pending, processing
+                processing = q.get_nowait()
+                latest.update({c: f for c, f in processing.items() if f is not None})
+            q.put_nowait(blocked_on_put)
+            del blocked_on_put
+            peak = max(peak, len(source._ring_nv12))
+        assert len(latest) == n_cams
+        assert reid_running is not None
+        assert n_cams <= peak <= 3 + n_cams + 8

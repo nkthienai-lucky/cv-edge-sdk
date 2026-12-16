@@ -10,13 +10,18 @@ import random
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from cv_edge_sdk.inference.nv12_triton import nv12_resize_gpu, nv12_to_rgb_chw
 from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
+from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import StructuredLogger
+
+# Slots allowed beyond ``ring_slots + num_cams`` by default; see ``max_ring_slots``.
+_DEFAULT_RING_HEADROOM = 8
 
 
 def is_zero_copy_nvdec_available() -> bool:
@@ -34,7 +39,54 @@ def is_zero_copy_nvdec_available() -> bool:
 
 
 class ZeroCopyNvdecMultiSource:
-    """Decode N streams via NVDEC into preallocated CUDA ring buffers (zero host copies)."""
+    """Decode N streams via NVDEC into preallocated CUDA ring buffers (zero host copies).
+
+    Buffer lifetime contract
+    ------------------------
+    In NV12-native mode the frames from ``read_batch()`` and the tensor from
+    ``last_packed_nv12`` alias a ring slot. ``ring_slots`` is the initial slot count; the ring
+    grows when every slot is pinned, and ``read_batch()`` never blocks waiting for a consumer.
+
+    A slot is pinned by the *Python tensor objects this class returned*, tracked by weakref.
+    One live object pins its whole slot, i.e. the frames of all cameras in that batch.
+
+    Pins the slot:
+
+    - a frame object from the ``read_batch()`` dict, held directly or inside any container
+      (the dict itself, a tuple, a queue item, a dataclass);
+    - the tensor object returned by ``last_packed_nv12``.
+
+    Does NOT pin the slot, even though it may still point at the slot's memory:
+
+    - views and slices of a frame: ``frame[:h]``, ``frame.view(...)``, ``frame.reshape(...)``,
+      ``frame.unsqueeze(0)``, ``frame.detach()``;
+    - arrays or other aliases built over the frame's memory, such as ``.numpy()`` on a
+      host tensor, or a saved ``data_ptr()``;
+    - CUDA kernels or async copies that are still reading the frame on another stream.
+
+    Once the last pinning object is gone, a later ``read_batch()`` may overwrite all of the
+    above without any error. To keep data safely:
+
+    - to use a view or alias, hold the frame object for at least as long as the view;
+    - to keep pixels beyond the batch, take a copy with ``frame.clone()`` (or
+      ``frame[:h].clone()``), which owns its memory and pins nothing;
+    - before dropping a frame that was read asynchronously on the GPU, finish or
+      synchronize that work.
+
+    Growth limit
+    ------------
+    ``max_ring_slots`` caps the ring. When every slot is pinned and the cap is reached,
+    ``read_batch()`` raises ``AppError`` ``CV_VRAM_001`` before decoding anything; it can be
+    called again after the consumer releases a batch. A slot holds
+    ``num_cams * height * 3 // 2 * width`` bytes.
+
+    The default is ``ring_slots + num_cams + 8``: one slot per camera, because a consumer
+    caching the latest frame of each camera can pin that many different slots when cameras
+    are staggered across batches, plus 8 for whole batches in flight (a queue of 2, one
+    blocked on put, one in processing, a pending and a running async job, one being
+    decoded). It is a guard against consumers that never release, not a VRAM budget; pass
+    a lower value to enforce one.
+    """
 
     is_cuda_zero_copy: bool = True
 
@@ -48,6 +100,7 @@ class ZeroCopyNvdecMultiSource:
         device_id: int = 0,
         buffer_size: int = 2,
         ring_slots: int = 3,
+        max_ring_slots: int | None = None,
         rtsp_reconnect_max_attempts: int = 5,
         rtsp_reconnect_backoff_sec: float = 0.5,
         max_rtsp_backoff_sec: float = 10.0,
@@ -74,6 +127,16 @@ class ZeroCopyNvdecMultiSource:
         self._device_id = int(device_id)
         self._buffer_size = max(2, int(buffer_size))
         self._ring_slots = max(2, int(ring_slots))
+        self._max_ring_slots = (
+            self._ring_slots + len(self._cam_ids) + _DEFAULT_RING_HEADROOM
+            if max_ring_slots is None
+            else int(max_ring_slots)
+        )
+        if self._max_ring_slots < self._ring_slots:
+            raise ValueError(
+                f"max_ring_slots ({self._max_ring_slots}) must be >= ring_slots "
+                f"({self._ring_slots})"
+            )
         self._max_rtsp_reconnects = max(0, int(rtsp_reconnect_max_attempts))
         self._base_rtsp_backoff_sec = max(0.05, float(rtsp_reconnect_backoff_sec))
         self._max_rtsp_backoff_sec = max(self._base_rtsp_backoff_sec, float(max_rtsp_backoff_sec))
@@ -110,6 +173,8 @@ class ZeroCopyNvdecMultiSource:
         self._decode_stream: Any = None
         self._slot_events: list[Any] = []
         self._ring_nv12: list[Any] = []
+        self._slot_refs: list[list[weakref.ref[Any]]] = []
+        self._slot_refs_lock = threading.Lock()
         self._ready_event: Any = None
         self._has_ready_event = False
         self._slot_idx = 0
@@ -145,16 +210,53 @@ class ZeroCopyNvdecMultiSource:
 
         self._ring_nv12 = []
         if self._use_nv12_native and hasattr(torch, "empty") and hasattr(torch, "uint8"):
-            exp_h = (self._height * 3) // 2
-            device_str = f"cuda:{self._device_id}"
-            self._ring_nv12 = [
-                torch.empty(
-                    (n_cams, exp_h, self._width),
-                    dtype=torch.uint8,
-                    device=device_str,
-                )
-                for _ in range(self._ring_slots)
-            ]
+            self._ring_nv12 = [self._alloc_slot_buffer() for _ in range(self._ring_slots)]
+        self._slot_refs = [[] for _ in self._ring_nv12]
+
+    def _alloc_slot_buffer(self) -> Any:
+        return self._torch.empty(
+            (len(self._cam_ids), (self._height * 3) // 2, self._width),
+            dtype=self._torch.uint8,
+            device=f"cuda:{self._device_id}",
+        )
+
+    def _pin_slot(self, slot: int, handed_out: Any) -> None:
+        with self._slot_refs_lock:
+            self._slot_refs[slot].append(weakref.ref(handed_out))
+
+    def _acquire_slot(self) -> int:
+        """Return the next ring slot no consumer still references, growing the ring if none."""
+        n_slots = len(self._ring_nv12)
+        with self._slot_refs_lock:
+            for offset in range(n_slots):
+                slot = (self._slot_idx + offset) % n_slots
+                refs = self._slot_refs[slot]
+                refs[:] = [r for r in refs if r() is not None]
+                if not refs:
+                    self._slot_idx = (slot + 1) % n_slots
+                    return slot
+        if n_slots >= self._max_ring_slots:
+            raise AppError(
+                "CV_VRAM_001",
+                f"NVDEC ring exhausted: all slots are still referenced by the consumer "
+                f"(max_ring_slots={self._max_ring_slots}). Release or clone() retained frames, "
+                f"or raise max_ring_slots.",
+                details={"max_ring_slots": self._max_ring_slots, "num_cams": len(self._cam_ids)},
+            )
+        # Allocate on the decode stream so the caching allocator orders reuse against it.
+        with self._torch.cuda.stream(self._decode_stream):
+            buf = self._alloc_slot_buffer()
+        event = self._torch.cuda.Event()
+        with self._slot_refs_lock:
+            self._ring_nv12.append(buf)
+            self._slot_events.append(event)
+            self._slot_refs.append([])
+            self._slot_idx = 0
+        self._logger.warning(
+            "nvdec_ring_grown",
+            context={"ring_slots": n_slots + 1, "configured": self._ring_slots},
+        )
+        return n_slots
 
     def _open_decoder(self, uri: str) -> Any:
         color_type = (
@@ -252,10 +354,16 @@ class ZeroCopyNvdecMultiSource:
 
     @property
     def last_packed_nv12(self) -> Any | None:
-        """Return the active ring slot tensor ``(N, H*3//2, W)`` for batched Triton/MotionGate."""
-        if not self._ring_nv12 or self._last_slot_idx is None:
+        """Return a view of the active ring slot ``(N, H*3//2, W)`` for Triton/MotionGate.
+
+        The slot is not reused while the returned tensor object is referenced.
+        """
+        slot = self._last_slot_idx
+        if not self._ring_nv12 or slot is None:
             return None
-        return self._ring_nv12[self._last_slot_idx]
+        view = self._ring_nv12[slot][:]
+        self._pin_slot(slot, view)
+        return view
 
     def _copy_frame_to_slot(
         self,
@@ -336,8 +444,7 @@ class ZeroCopyNvdecMultiSource:
             eos_snapshot = set(self._eos_cams)
 
         torch = self._torch
-        slot = self._slot_idx
-        self._slot_idx = (slot + 1) % self._ring_slots
+        slot = self._acquire_slot() if self._ring_nv12 else 0
         slot_buf = self._ring_nv12[slot] if self._ring_nv12 else None
         slot_event = self._slot_events[slot] if self._ring_nv12 else self._slot_events[0]
 
@@ -412,7 +519,10 @@ class ZeroCopyNvdecMultiSource:
                     frames[cid] = None
                 else:
                     raw_t = torch.from_dlpack(frs[0])
-                    frames[cid] = self._copy_frame_to_slot(raw_t, cam_i, slot_buf)
+                    frame = self._copy_frame_to_slot(raw_t, cam_i, slot_buf)
+                    if slot_buf is not None and raw_t.ndim == 2:
+                        self._pin_slot(slot, frame)
+                    frames[cid] = frame
 
                 cam_fi = self._cam_frame_idx[cam_i]
                 self._cam_frame_idx[cam_i] = cam_fi + 1
@@ -461,6 +571,7 @@ class ZeroCopyNvdecMultiSource:
                     dec.end()
         self._decoders.clear()
         self._ring_nv12.clear()
+        self._slot_refs.clear()
         self._slot_events.clear()
         self._has_ready_event = False
         self._last_slot_idx = None

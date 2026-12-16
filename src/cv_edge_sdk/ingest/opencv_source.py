@@ -14,9 +14,10 @@ from typing import Any, Self
 
 import cv2
 
+from cv_edge_sdk.ingest._pipe_utils import describe_source_uri
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
-from cv_edge_sdk.observability.logging import StructuredLogger, scrub_secrets
+from cv_edge_sdk.observability.logging import StructuredLogger
 
 
 def is_live_stream_uri(source_uri: str | Path) -> bool:
@@ -53,7 +54,7 @@ class OpenCvVideoSource:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._raw_uri = str(source_uri)
-        self._safe_uri = str(scrub_secrets(self._raw_uri))
+        self._safe_uri = describe_source_uri(self._raw_uri)
         self._cam_id = cam_id
         self._target_size = target_size
         self._active_kind = active_kind
