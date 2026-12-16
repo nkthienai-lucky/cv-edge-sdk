@@ -103,6 +103,13 @@ def decoder_exit_error(
 
     Must run before ``cleanup_subprocess``: cleanup terminates a child that is still shutting
     down (replacing its real exit status with ours) and closes stderr under the drainer.
+
+    FFmpeg handles SIGINT and SIGTERM itself and exits with status 255. A child stopped from
+    outside, including by Ctrl-C or any other signal sent to the whole process group, is
+    therefore reported as ``CV_INGEST_002`` (``exit=255``) unless the source's ``close()``
+    was called first. 255 is deliberately not treated as clean: FFmpeg also uses it for
+    real failures. Applications that shut down on a signal should call ``close()`` or
+    ignore this error while stopping.
     """
     try:
         rc = proc.wait(timeout=exit_timeout)
