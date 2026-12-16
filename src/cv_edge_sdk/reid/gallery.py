@@ -95,10 +95,28 @@ def _prepare_batch_query_array(
     registry: ErrorRegistry | None = None,
 ) -> np.ndarray:
     """Validate and convert batch query embeddings to contiguous float32 (Q, dim)."""
-    raw = np.asarray(query_embs)
-    if raw.dtype == np.bool_:
-        raise AppError("CV_MTMC_001", "query_embs must not be boolean", registry=registry)
-    arr = np.ascontiguousarray(raw, dtype=np.float32)
+    if not isinstance(query_embs, np.ndarray):
+        for row in query_embs:
+            if isinstance(row, np.ndarray):
+                if row.dtype == np.bool_:
+                    raise AppError(
+                        "CV_MTMC_001", "query_embs must not be boolean", registry=registry
+                    )
+            else:
+                for val in row:
+                    if isinstance(val, (bool, np.bool_)):
+                        raise AppError(
+                            "CV_MTMC_001", "query_embs must not be boolean", registry=registry
+                        )
+    try:
+        raw = np.asarray(query_embs)
+        if raw.dtype == np.bool_:
+            raise AppError("CV_MTMC_001", "query_embs must not be boolean", registry=registry)
+        arr = np.ascontiguousarray(raw, dtype=np.float32)
+    except AppError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise AppError("CV_MTMC_001", f"Invalid query_embs: {exc}", registry=registry) from exc
     if arr.ndim != 2 or arr.shape[1] != dim:
         raise AppError(
             "CV_MTMC_001",
@@ -110,16 +128,30 @@ def _prepare_batch_query_array(
 
 def _normalize_batch_part_vis(
     n_q: int,
-    part_vis_q: tuple[float, float] | Sequence[tuple[float, float]],
+    part_vis_q: tuple[float, float] | Sequence[tuple[float, float]] | np.ndarray,
     *,
     registry: ErrorRegistry | None = None,
 ) -> list[tuple[float, float]]:
     """Expand scalar or sequence part_vis_q into per-query tuples."""
-    if (
-        isinstance(part_vis_q, Sequence)
-        and len(part_vis_q) > 0
-        and isinstance(part_vis_q[0], (tuple, list))
-    ):
+    if isinstance(part_vis_q, np.ndarray):
+        if part_vis_q.ndim == 2:
+            pv_list = [(float(p[0]), float(p[1])) for p in part_vis_q]
+        elif part_vis_q.ndim == 1 and part_vis_q.size == 2:
+            p0 = (float(part_vis_q[0]), float(part_vis_q[1]))
+            pv_list = [p0] * n_q
+        else:
+            raise AppError(
+                "CV_MTMC_001",
+                f"Expected part_vis_q of shape ({n_q}, 2) or (2,), got {part_vis_q.shape}",
+                registry=registry,
+            )
+    elif len(part_vis_q) == 0:
+        raise AppError(
+            "CV_MTMC_001",
+            f"Expected {n_q} part_vis entries, got 0",
+            registry=registry,
+        )
+    elif isinstance(part_vis_q[0], (tuple, list, np.ndarray)):
         pv_list = [(float(p[0]), float(p[1])) for p in part_vis_q]  # type: ignore[index]
     else:
         p0 = (float(part_vis_q[0]), float(part_vis_q[1]))  # type: ignore[arg-type]
@@ -411,35 +443,140 @@ class PythonVectorGallery:
         min_sim: float = 0.0,
         part_vis_q: tuple[float, float] | Sequence[tuple[float, float]] = (1.0, 1.0),
     ) -> list[list[GalleryHit]]:
-        arr = np.asarray(query_embs, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[1] != self._dim:
-            raise AppError(
-                "CV_MTMC_001",
-                f"Expected query_embs of shape (Q, {self._dim}), got {arr.shape}",
-                registry=self._registry,
-            )
+        arr = _prepare_batch_query_array(query_embs, self._dim, registry=self._registry)
         n_q = int(arr.shape[0])
         if n_q == 0:
             return []
-        pv_list = _normalize_batch_part_vis(n_q, part_vis_q, registry=self._registry)
-        if int(top_k) <= 0:
-            return [[] for _ in range(n_q)]
-        return [
-            self.search(
-                arr[i],
-                top_k=top_k,
-                class_label=class_label,
-                allowed_classes=allowed_classes,
-                allowed_camera_ids=allowed_camera_ids,
-                exclude_camera_id=exclude_camera_id,
-                exclude_uids=exclude_uids,
-                min_t_ms=min_t_ms,
-                max_t_ms=max_t_ms,
-                min_sim=min_sim,
-                part_vis_q=pv_list[i],
+        if not np.isfinite(arr).all():
+            raise AppError(
+                "CV_MTMC_001",
+                "Embedding 'query_embs' contains NaN or Inf",
+                registry=self._registry,
             )
-            for i in range(n_q)
-        ]
+        norms = np.linalg.norm(arr.astype(np.float64), axis=1)
+        if not np.all(np.isfinite(norms)) or bool((norms < 1e-6).any()):
+            raise AppError(
+                "CV_MTMC_001",
+                "Embedding 'query_embs' norm below 1e-6",
+                registry=self._registry,
+            )
+        q_norm = np.asarray(arr.astype(np.float64) / norms[:, None], dtype=np.float32)
+        pv_list = _normalize_batch_part_vis(n_q, part_vis_q, registry=self._registry)
+        top_k_int = int(top_k)
+        if top_k_int <= 0 or not self._entries:
+            return [[] for _ in range(n_q)]
+
+        allowed_set = set(allowed_classes) if allowed_classes is not None else None
+        allowed_cam_set = set(allowed_camera_ids) if allowed_camera_ids is not None else None
+        excluded_uid_set = set(exclude_uids) if exclude_uids is not None else set()
+
+        cands: list[_GalleryEntry] = []
+        for entry in self._entries.values():
+            if entry.uid in excluded_uid_set:
+                continue
+            if allowed_cam_set is not None and entry.camera_id not in allowed_cam_set:
+                continue
+            if exclude_camera_id is not None and entry.camera_id == exclude_camera_id:
+                continue
+            if class_label is not None and entry.class_label != class_label:
+                continue
+            if allowed_set is not None and entry.class_label not in allowed_set:
+                continue
+            if min_t_ms is not None and entry.t_end_ms < min_t_ms:
+                continue
+            if max_t_ms is not None and entry.t_start_ms > max_t_ms:
+                continue
+            cands.append(entry)
+
+        if not cands:
+            return [[] for _ in range(n_q)]
+
+        q_f64 = q_norm.astype(np.float64)
+        g_mat = np.vstack([e.emb for e in cands]).astype(np.float64)
+        sims = np.clip(q_f64 @ g_mat.T, -1.0, 1.0)
+
+        alt_pairs = [(j, e.alt_emb) for j, e in enumerate(cands) if e.alt_emb is not None]
+        if alt_pairs:
+            alt_idx = [j for j, _ in alt_pairs]
+            g_alt = np.vstack([ae for _, ae in alt_pairs])
+            alt_sims = np.clip(q_f64 @ g_alt.astype(np.float64).T, -1.0, 1.0)
+            sims[:, alt_idx] = np.maximum(sims[:, alt_idx], alt_sims)
+
+        occ_threshold = 0.40
+        occ_cand_idx = [j for j, e in enumerate(cands) if min(e.part_vis) < occ_threshold]
+        min_sim_f = float(min_sim)
+
+        results: list[list[GalleryHit]] = []
+        for qi in range(n_q):
+            pv_q = pv_list[qi]
+            row_sims = sims[qi]
+            if min(pv_q) < occ_threshold:
+                qv = q_norm[qi]
+                row_sims = row_sims.copy()
+                for j, entry in enumerate(cands):
+                    s = part_aware_cosine_sim(
+                        qv,
+                        entry.emb,
+                        part_vis_q=pv_q,
+                        part_vis_p=entry.part_vis,
+                        part_layout=self._part_layout,
+                    )
+                    if entry.alt_emb is not None:
+                        s_alt = part_aware_cosine_sim(
+                            qv,
+                            entry.alt_emb,
+                            part_vis_q=pv_q,
+                            part_vis_p=entry.part_vis,
+                            part_layout=self._part_layout,
+                        )
+                        if s_alt > s:
+                            s = s_alt
+                    row_sims[j] = s
+            elif occ_cand_idx:
+                qv = q_norm[qi]
+                row_sims = row_sims.copy()
+                for j in occ_cand_idx:
+                    entry = cands[j]
+                    s = part_aware_cosine_sim(
+                        qv,
+                        entry.emb,
+                        part_vis_q=pv_q,
+                        part_vis_p=entry.part_vis,
+                        part_layout=self._part_layout,
+                    )
+                    if entry.alt_emb is not None:
+                        s_alt = part_aware_cosine_sim(
+                            qv,
+                            entry.alt_emb,
+                            part_vis_q=pv_q,
+                            part_vis_p=entry.part_vis,
+                            part_layout=self._part_layout,
+                        )
+                        if s_alt > s:
+                            s = s_alt
+                    row_sims[j] = s
+
+            match_idx = np.flatnonzero(row_sims >= min_sim_f)
+            if match_idx.size == 0:
+                results.append([])
+                continue
+            hits = [
+                GalleryHit(
+                    uid=cands[j].uid,
+                    global_id=cands[j].global_id,
+                    camera_id=cands[j].camera_id,
+                    class_label=cands[j].class_label,
+                    t_start_ms=cands[j].t_start_ms,
+                    t_end_ms=cands[j].t_end_ms,
+                    exact_key=cands[j].exact_key,
+                    sim=float(row_sims[j]),
+                    part_vis=cands[j].part_vis,
+                )
+                for j in match_idx.tolist()
+            ]
+            hits.sort(key=lambda h: (-h.sim, h.uid))
+            results.append(hits[:top_k_int])
+        return results
 
     def rebind_global_id(self, old_global_id: str, new_global_id: str) -> int:
         changed = 0
@@ -723,6 +860,19 @@ class VectorGallery:
         n_q = int(arr.shape[0])
         if n_q == 0:
             return []
+        if not np.isfinite(arr).all():
+            raise AppError(
+                "CV_MTMC_001",
+                "Embedding 'query_embs' contains NaN or Inf",
+                registry=self._registry,
+            )
+        norms = np.linalg.norm(arr.astype(np.float64), axis=1)
+        if not np.all(np.isfinite(norms)) or bool((norms < 1e-6).any()):
+            raise AppError(
+                "CV_MTMC_001",
+                "Embedding 'query_embs' norm below 1e-6",
+                registry=self._registry,
+            )
         pv_list = _normalize_batch_part_vis(n_q, part_vis_q, registry=self._registry)
         if int(top_k) <= 0:
             return [[] for _ in range(n_q)]

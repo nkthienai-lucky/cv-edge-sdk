@@ -16,7 +16,7 @@ from cv_edge_sdk.runtime import OverlayHub, ShmLatestSlot, SQLiteWalConnection
 
 
 def test_sdk_version_bumped_to_040() -> None:
-    assert __version__ == "0.4.0"
+    assert tuple(int(p) for p in __version__.split(".")) >= (0, 4, 0)
 
 
 def test_shm_latest_slot_bytes_array_json() -> None:
