@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 import subprocess
 import threading
@@ -22,6 +23,77 @@ from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
 from cv_edge_sdk.ingest.protocol import VideoFrame, probe_video_stream, probe_video_stream_batch
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 from cv_edge_sdk.observability.logging import StructuredLogger, scrub_secrets
+
+HwAccelKind = Literal["none", "auto", "vaapi", "qsv"]
+ActiveHwAccelKind = Literal["none", "vaapi", "qsv"]
+_VALID_HWACCEL = frozenset({"none", "auto", "vaapi", "qsv"})
+
+
+def _validate_hwaccel(hwaccel: str) -> HwAccelKind:
+    if hwaccel not in _VALID_HWACCEL:
+        raise ValueError(
+            f"Unsupported hwaccel {hwaccel!r}; expected one of {sorted(_VALID_HWACCEL)}"
+        )
+    return hwaccel  # type: ignore[return-value]
+
+
+def probe_hw_decoders(
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    vaapi_device: str = "/dev/dri/renderD128",
+) -> dict[str, bool]:
+    """Probe available hardware video acceleration methods safely without throwing."""
+    out = {"vaapi": False, "qsv": False, "cuda": False, "rkmpp": False}
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-hwaccels"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        methods = {
+            ln.strip().lower()
+            for ln in proc.stdout.splitlines()
+            if ln.strip() and not ln.strip().lower().startswith("hardware acceleration")
+        }
+    except (OSError, subprocess.SubprocessError):
+        return out
+
+    has_dri_rw = (
+        bool(vaapi_device)
+        and Path(vaapi_device).exists()
+        and os.access(vaapi_device, os.R_OK | os.W_OK)
+    )
+    out["vaapi"] = ("vaapi" in methods) and has_dri_rw
+    out["qsv"] = ("qsv" in methods) and has_dri_rw
+    out["cuda"] = ("cuda" in methods) and (
+        Path("/dev/nvidiactl").exists() or Path("/dev/dxg").exists()
+    )
+    out["rkmpp"] = ("rkmpp" in methods) and Path("/dev/mpp_service").exists()
+    return out
+
+
+def _resolve_hw_candidates(
+    requested: HwAccelKind,
+    *,
+    ffmpeg_bin: str,
+    vaapi_device: str,
+) -> list[ActiveHwAccelKind]:
+    if requested == "none":
+        return ["none"]
+    if requested == "vaapi":
+        return ["vaapi", "none"]
+    if requested == "qsv":
+        return ["qsv", "none"]
+    probed = probe_hw_decoders(ffmpeg_bin=ffmpeg_bin, vaapi_device=vaapi_device)
+    cands: list[ActiveHwAccelKind] = []
+    if probed["qsv"]:
+        cands.append("qsv")
+    if probed["vaapi"]:
+        cands.append("vaapi")
+    cands.append("none")
+    return cands
 
 
 def _resolve_even_size(
@@ -63,6 +135,9 @@ class FFmpegCpuSource:
         output_pix_fmt: Literal["nv12", "bgr24"] = "nv12",
         sws_flags: str = "fast_bilinear",
         skip_frame_noref: bool = False,
+        hwaccel: HwAccelKind = "none",
+        vaapi_device: str = "/dev/dri/renderD128",
+        decode_fps: float | None = None,
         rtsp_transport: str = "tcp",
         rtsp_timeout_us: int = 5_000_000,
         max_reconnects: int = 3,
@@ -81,6 +156,15 @@ class FFmpegCpuSource:
         self._output_pix_fmt: Literal["nv12", "bgr24"] = output_pix_fmt
         self._sws_flags = str(sws_flags)
         self._skip_frame_noref = bool(skip_frame_noref)
+        self._hwaccel: HwAccelKind = _validate_hwaccel(hwaccel)
+        self._vaapi_device = str(vaapi_device)
+        self._decode_fps = (
+            float(decode_fps)
+            if decode_fps is not None and math.isfinite(float(decode_fps)) and float(decode_fps) > 0
+            else None
+        )
+        self._eff_decode_fps: float | None = self._decode_fps
+        self._resolved_hwaccel: ActiveHwAccelKind = "none"
         self._rtsp_transport = str(rtsp_transport)
         self._rtsp_timeout_us = int(rtsp_timeout_us)
         self._is_live = is_live_stream_uri(self._raw_uri)
@@ -93,7 +177,7 @@ class FFmpegCpuSource:
 
         self._width = 0
         self._height = 0
-        self._needs_scale = self._target_size is not None
+        self._needs_scale = False
         self._fps = 30.0
         self._active_kind = "unopened"
         self._frame_idx = 0
@@ -123,10 +207,17 @@ class FFmpegCpuSource:
         return self._active_kind
 
     @property
+    def active_hwaccel(self) -> ActiveHwAccelKind:
+        return self._resolved_hwaccel
+
+    @property
     def stderr_tail(self) -> list[str]:
         return list(self._stderr_lines)
 
-    def _build_cmd(self, out_w: int, out_h: int) -> list[str]:
+    def _build_cmd(
+        self, out_w: int, out_h: int, *, hwaccel: ActiveHwAccelKind | None = None
+    ) -> list[str]:
+        eff_hw = self._resolved_hwaccel if hwaccel is None else hwaccel
         cmd = [
             self._ffmpeg_bin,
             "-hide_banner",
@@ -135,6 +226,21 @@ class FFmpegCpuSource:
             "-threads",
             str(self._threads),
         ]
+        if eff_hw == "vaapi":
+            cmd.extend(
+                [
+                    "-hwaccel",
+                    "vaapi",
+                    "-hwaccel_device",
+                    self._vaapi_device,
+                    "-hwaccel_output_format",
+                    "vaapi",
+                ]
+            )
+        elif eff_hw == "qsv":
+            if self._vaapi_device:
+                cmd.extend(["-qsv_device", self._vaapi_device])
+            cmd.extend(["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"])
         if self._skip_frame_noref:
             cmd.extend(["-skip_frame", "noref"])
         if self._is_live and self._raw_uri.lower().startswith(("rtsp://", "rtsps://")):
@@ -147,13 +253,34 @@ class FFmpegCpuSource:
                 ]
             )
         cmd.extend(["-i", self._raw_uri])
-        if self._needs_scale or self._target_size is not None:
-            cmd.extend(
-                [
-                    "-vf",
-                    f"scale={out_w}:{out_h}:flags={self._sws_flags},format={self._output_pix_fmt}",
-                ]
-            )
+
+        vf_parts: list[str] = []
+        if eff_hw == "vaapi":
+            if self._needs_scale:
+                vf_parts.append(f"scale_vaapi=w={out_w}:h={out_h}:format=nv12")
+            vf_parts.extend(["hwdownload", "format=nv12"])
+            if self._eff_decode_fps is not None:
+                vf_parts.append(f"fps={self._eff_decode_fps:g}")
+            if self._output_pix_fmt != "nv12":
+                vf_parts.append(f"format={self._output_pix_fmt}")
+        elif eff_hw == "qsv":
+            if self._needs_scale:
+                vf_parts.append(f"scale_qsv=w={out_w}:h={out_h}:format=nv12")
+            vf_parts.extend(["hwdownload", "format=nv12"])
+            if self._eff_decode_fps is not None:
+                vf_parts.append(f"fps={self._eff_decode_fps:g}")
+            if self._output_pix_fmt != "nv12":
+                vf_parts.append(f"format={self._output_pix_fmt}")
+        else:
+            if self._needs_scale:
+                vf_parts.append(f"scale={out_w}:{out_h}:flags={self._sws_flags}")
+            if self._eff_decode_fps is not None:
+                vf_parts.append(f"fps={self._eff_decode_fps:g}")
+            if vf_parts:
+                vf_parts.append(f"format={self._output_pix_fmt}")
+
+        if vf_parts:
+            cmd.extend(["-vf", ",".join(vf_parts)])
         cmd.extend(["-f", "rawvideo", "-pix_fmt", self._output_pix_fmt, "pipe:1"])
         return cmd
 
@@ -210,7 +337,7 @@ class FFmpegCpuSource:
                     cam_id=self._cam_id,
                     frame_id=self._frame_idx,
                     error_code="CV_INGEST_003",
-                    context={"delay_sec": round(delay, 3)},
+                    context={"delay_sec": round(delay, 3), "hwaccel": self._resolved_hwaccel},
                 )
             if delay > 0.0:
                 self._sleep_fn(delay)
@@ -224,6 +351,25 @@ class FFmpegCpuSource:
                 self._cleanup_proc()
             except OSError:
                 self._cleanup_proc()
+        if self._resolved_hwaccel != "none" and not self._closed:
+            prev_hw = self._resolved_hwaccel
+            self._resolved_hwaccel = "none"
+            self._active_kind = "ffmpeg_cpu"
+            if self._logger is not None:
+                self._logger.warning(
+                    f"FFmpeg {prev_hw} reconnect failed; falling back to CPU",
+                    cam_id=self._cam_id,
+                    frame_id=self._frame_idx,
+                )
+            self._cleanup_proc()
+            try:
+                self._launch_proc()
+                if self._proc is not None and read_exact_into(
+                    self._proc.stdout, buf, self._frame_bytes
+                ):
+                    return True
+            except OSError:
+                pass
         self._cleanup_proc()
         return False
 
@@ -232,6 +378,7 @@ class FFmpegCpuSource:
         self.close()
         self._closed = False
         self._active_kind = "unopened"
+        self._resolved_hwaccel = "none"
         self._frame_idx = 0
         self._slot = 0
         self._primed_slot = None
@@ -243,42 +390,74 @@ class FFmpegCpuSource:
         )
         self._width = out_w
         self._height = out_h
-        self._needs_scale = self._target_size is not None or (out_w, out_h) != (src_w, src_h)
-        self._fps = fps
+        self._needs_scale = (out_w, out_h) != (src_w, src_h)
+        if self._decode_fps is not None and self._decode_fps < fps:
+            self._eff_decode_fps = self._decode_fps
+            self._fps = self._decode_fps
+        else:
+            self._eff_decode_fps = None
+            self._fps = fps
         self._frame_bytes = (
             (out_w * out_h * 3) // 2 if self._output_pix_fmt == "nv12" else out_w * out_h * 3
         )
         self._ring = (bytearray(self._frame_bytes), bytearray(self._frame_bytes))
 
+        candidates = _resolve_hw_candidates(
+            self._hwaccel, ffmpeg_bin=self._ffmpeg_bin, vaapi_device=self._vaapi_device
+        )
+        last_rc: int | None = None
+        last_os_exc: OSError | None = None
         try:
-            self._launch_proc()
-            if self._proc is not None and read_exact_into(
-                self._proc.stdout, self._ring[0], self._frame_bytes
-            ):
-                self._primed_slot = 0
-                self._slot = 1
-                self._active_kind = "ffmpeg_cpu"
-                return
-            rc = self._proc.poll() if self._proc is not None else None
-            self._cleanup_proc()
+            for hw in candidates:
+                self._resolved_hwaccel = hw
+                self._stderr_lines.clear()
+                last_os_exc = None
+                try:
+                    self._launch_proc()
+                except OSError as exc:
+                    self._cleanup_proc()
+                    last_os_exc = exc
+                    if hw != "none":
+                        continue
+                    raise AppError(
+                        "CV_INGEST_002",
+                        f"Failed to launch FFmpeg CPU ({self._ffmpeg_bin}): {exc}",
+                        details={"source_uri": self._safe_uri},
+                        registry=self._registry,
+                    ) from exc
+                if self._proc is not None and read_exact_into(
+                    self._proc.stdout, self._ring[0], self._frame_bytes
+                ):
+                    self._primed_slot = 0
+                    self._slot = 1
+                    self._active_kind = f"ffmpeg_{hw}" if hw != "none" else "ffmpeg_cpu"
+                    return
+                proc_ref = self._proc
+                self._cleanup_proc()
+                last_rc = proc_ref.returncode if proc_ref is not None else None
+                if hw != "none" and self._logger is not None:
+                    self._logger.warning(
+                        f"FFmpeg {hw} decode failed; falling back cleanly to CPU",
+                        cam_id=self._cam_id,
+                        context={"exit_code": last_rc, "stderr": "; ".join(self._stderr_lines)},
+                    )
+            if last_os_exc is not None:
+                raise AppError(
+                    "CV_INGEST_002",
+                    f"Failed to launch FFmpeg CPU ({self._ffmpeg_bin}): {last_os_exc}",
+                    details={"source_uri": self._safe_uri},
+                    registry=self._registry,
+                ) from last_os_exc
             tail = "; ".join(self._stderr_lines)
             raise AppError(
                 "CV_INGEST_002",
-                f"FFmpeg CPU produced no frames (exit={rc}): {tail}",
+                f"FFmpeg CPU produced no frames (exit={last_rc}): {tail}",
                 details={"source_uri": self._safe_uri},
                 registry=self._registry,
             )
         except AppError:
             self._cleanup_proc()
             raise
-        except OSError as exc:
-            self._cleanup_proc()
-            raise AppError(
-                "CV_INGEST_002",
-                f"Failed to launch FFmpeg CPU ({self._ffmpeg_bin}): {exc}",
-                details={"source_uri": self._safe_uri},
-                registry=self._registry,
-            ) from exc
         except Exception:
             self._cleanup_proc()
             raise
@@ -339,6 +518,8 @@ class FFmpegCpuSource:
     def close(self) -> None:
         self._closed = True
         self._primed_slot = None
+        self._resolved_hwaccel = "none"
+        self._active_kind = "unopened"
         self._cleanup_proc()
 
     def __enter__(self) -> Self:
@@ -469,6 +650,9 @@ class SharedCpuFFmpegMultiSource:
         output_pix_fmt: Literal["nv12", "bgr24"] = "nv12",
         sws_flags: str = "fast_bilinear",
         skip_frame_noref: bool = False,
+        hwaccel: HwAccelKind = "none",
+        vaapi_device: str = "/dev/dri/renderD128",
+        decode_fps: float | None = None,
         rtsp_transport: str = "tcp",
         rtsp_timeout_us: int = 5_000_000,
         max_reconnects: int = 3,
@@ -490,6 +674,16 @@ class SharedCpuFFmpegMultiSource:
         self._output_pix_fmt: Literal["nv12", "bgr24"] = output_pix_fmt
         self._sws_flags = str(sws_flags)
         self._skip_frame_noref = bool(skip_frame_noref)
+        self._hwaccel: HwAccelKind = _validate_hwaccel(hwaccel)
+        self._vaapi_device = str(vaapi_device)
+        self._decode_fps = (
+            float(decode_fps)
+            if decode_fps is not None and math.isfinite(float(decode_fps)) and float(decode_fps) > 0
+            else None
+        )
+        self._eff_decode_fps: float | None = self._decode_fps
+        self._resolved_hwaccel: ActiveHwAccelKind = "none"
+        self._src_sizes: list[tuple[int, int]] = []
         self._rtsp_transport = str(rtsp_transport)
         self._rtsp_timeout_us = int(rtsp_timeout_us)
         self._max_reconnects = max(0, int(max_reconnects))
@@ -501,8 +695,9 @@ class SharedCpuFFmpegMultiSource:
 
         self._width = 0
         self._height = 0
-        self._needs_scale = self._target_size is not None
+        self._needs_scale = False
         self._fps = 30.0
+        self._active_kind = "unopened"
         self._frame_idx = 0
         self._frame_bytes = 0
         self._ring: tuple[bytearray, bytearray] = (bytearray(), bytearray())
@@ -533,10 +728,53 @@ class SharedCpuFFmpegMultiSource:
     def output_pix_fmt(self) -> Literal["nv12", "bgr24"]:
         return self._output_pix_fmt
 
-    def _build_cmd(self, w: int, h: int) -> list[str]:
+    @property
+    def active_kind(self) -> str:
+        return self._active_kind
+
+    @property
+    def active_hwaccel(self) -> ActiveHwAccelKind:
+        return self._resolved_hwaccel
+
+    def _build_cmd(self, w: int, h: int, *, hwaccel: ActiveHwAccelKind | None = None) -> list[str]:
+        eff_hw = self._resolved_hwaccel if hwaccel is None else hwaccel
         cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+        if eff_hw == "vaapi":
+            cmd.extend(
+                ["-init_hw_device", f"vaapi=va:{self._vaapi_device}", "-filter_hw_device", "va"]
+            )
+        elif eff_hw == "qsv":
+            if self._vaapi_device:
+                cmd.extend(
+                    [
+                        "-init_hw_device",
+                        f"vaapi=va:{self._vaapi_device}",
+                        "-init_hw_device",
+                        "qsv=qs@va",
+                        "-filter_hw_device",
+                        "qs",
+                    ]
+                )
+            else:
+                cmd.extend(["-init_hw_device", "qsv=qs:hw", "-filter_hw_device", "qs"])
+
         for uri in self._uris:
             cmd.extend(["-threads", str(self._threads_per_input)])
+            if eff_hw == "vaapi":
+                cmd.extend(
+                    [
+                        "-hwaccel",
+                        "vaapi",
+                        "-hwaccel_device",
+                        "va",
+                        "-hwaccel_output_format",
+                        "vaapi",
+                    ]
+                )
+            elif eff_hw == "qsv":
+                cmd.extend(
+                    ["-hwaccel", "qsv", "-hwaccel_device", "qs", "-hwaccel_output_format", "qsv"]
+                )
             if self._skip_frame_noref:
                 cmd.extend(["-skip_frame", "noref"])
             if is_live_stream_uri(uri) and uri.lower().startswith(("rtsp://", "rtsps://")):
@@ -550,31 +788,49 @@ class SharedCpuFFmpegMultiSource:
                 )
             cmd.extend(["-i", uri])
 
+        def _per_stream_ops(idx: int) -> list[str]:
+            src_sz = self._src_sizes[idx] if idx < len(self._src_sizes) else None
+            need_scale = src_sz is None or src_sz != (w, h)
+            ops: list[str] = []
+            if eff_hw == "vaapi":
+                if need_scale:
+                    ops.append(f"scale_vaapi=w={w}:h={h}:format=nv12")
+                ops.extend(["hwdownload", "format=nv12"])
+                if self._eff_decode_fps is not None:
+                    ops.append(f"fps={self._eff_decode_fps:g}")
+                if self._output_pix_fmt != "nv12":
+                    ops.append(f"format={self._output_pix_fmt}")
+            elif eff_hw == "qsv":
+                if need_scale:
+                    ops.append(f"scale_qsv=w={w}:h={h}:format=nv12")
+                ops.extend(["hwdownload", "format=nv12"])
+                if self._eff_decode_fps is not None:
+                    ops.append(f"fps={self._eff_decode_fps:g}")
+                if self._output_pix_fmt != "nv12":
+                    ops.append(f"format={self._output_pix_fmt}")
+            else:
+                if need_scale:
+                    ops.append(f"scale={w}:{h}:flags={self._sws_flags}")
+                if self._eff_decode_fps is not None:
+                    ops.append(f"fps={self._eff_decode_fps:g}")
+                if ops or self._num_cams > 1:
+                    ops.append(f"format={self._output_pix_fmt}")
+            return ops
+
         if self._num_cams == 1:
-            fg = f"[0:v]scale={w}:{h}:flags={self._sws_flags},format={self._output_pix_fmt}[vout]"
+            ops0 = _per_stream_ops(0)
+            if ops0:
+                cmd.extend(["-vf", ",".join(ops0)])
         else:
-            scales = [
-                f"[{i}:v]scale={w}:{h}:flags={self._sws_flags},format={self._output_pix_fmt}[v{i}]"
-                for i in range(self._num_cams)
-            ]
+            scales = [f"[{i}:v]{','.join(_per_stream_ops(i))}[v{i}]" for i in range(self._num_cams)]
             inputs = "".join(f"[v{i}]" for i in range(self._num_cams))
             fg = (
                 f"{';'.join(scales)};"
                 f"{inputs}vstack=inputs={self._num_cams},format={self._output_pix_fmt}[vout]"
             )
-        cmd.extend(
-            [
-                "-filter_complex",
-                fg,
-                "-map",
-                "[vout]",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                self._output_pix_fmt,
-                "pipe:1",
-            ]
-        )
+            cmd.extend(["-filter_complex", fg, "-map", "[vout]"])
+
+        cmd.extend(["-f", "rawvideo", "-pix_fmt", self._output_pix_fmt, "pipe:1"])
         return cmd
 
     def _cleanup_proc(self) -> None:
@@ -612,7 +868,7 @@ class SharedCpuFFmpegMultiSource:
                     f"({self._num_cams} cams, attempt {attempt + 1})",
                     frame_id=self._frame_idx,
                     error_code="CV_INGEST_003",
-                    context={"delay_sec": round(delay, 3)},
+                    context={"delay_sec": round(delay, 3), "hwaccel": self._resolved_hwaccel},
                 )
             if delay > 0.0:
                 self._sleep_fn(delay)
@@ -626,6 +882,24 @@ class SharedCpuFFmpegMultiSource:
                 self._cleanup_proc()
             except OSError:
                 self._cleanup_proc()
+        if self._resolved_hwaccel != "none" and not self._closed:
+            prev_hw = self._resolved_hwaccel
+            self._resolved_hwaccel = "none"
+            self._active_kind = "ffmpeg_cpu"
+            if self._logger is not None:
+                self._logger.warning(
+                    f"SharedCpuFFmpegMultiSource {prev_hw} reconnect failed; falling back to CPU",
+                    frame_id=self._frame_idx,
+                )
+            self._cleanup_proc()
+            try:
+                self._launch_proc(self._width, self._height)
+                if self._proc is not None and read_exact_into(
+                    self._proc.stdout, buf, self._frame_bytes
+                ):
+                    return True
+            except OSError:
+                pass
         self._cleanup_proc()
         return False
 
@@ -633,53 +907,91 @@ class SharedCpuFFmpegMultiSource:
         """Probe all streams concurrently, launch stacked FFmpeg CPU pipe, and prime tick 0."""
         self.close()
         self._closed = False
+        self._resolved_hwaccel = "none"
+        self._active_kind = "unopened"
         self._frame_idx = 0
         self._slot = 0
         self._primed_slot = None
         self._stderr_lines.clear()
 
         probed = probe_video_stream_batch(self._uris, registry=self._registry)
+        self._src_sizes = [(int(pw), int(ph)) for pw, ph, _ in probed]
         src_w, src_h, raw_fps = probed[0]
         w, h = _resolve_even_size(
             src_w, src_h, self._target_size, force_even=(self._output_pix_fmt == "nv12")
         )
         self._width = w
         self._height = h
-        self._fps = raw_fps if (math.isfinite(raw_fps) and 0.0 < raw_fps <= 1000.0) else 30.0
+        self._needs_scale = any(sz != (w, h) for sz in self._src_sizes)
+        base_fps = raw_fps if (math.isfinite(raw_fps) and 0.0 < raw_fps <= 1000.0) else 30.0
+        if self._decode_fps is not None and self._decode_fps < base_fps:
+            self._eff_decode_fps = self._decode_fps
+            self._fps = self._decode_fps
+        else:
+            self._eff_decode_fps = None
+            self._fps = base_fps
+        self._active_kind = "unopened"
         stacked_h = h * self._num_cams
         self._frame_bytes = (
             (w * stacked_h * 3) // 2 if self._output_pix_fmt == "nv12" else w * stacked_h * 3
         )
         self._ring = (bytearray(self._frame_bytes), bytearray(self._frame_bytes))
 
+        candidates = _resolve_hw_candidates(
+            self._hwaccel, ffmpeg_bin=self._ffmpeg_bin, vaapi_device=self._vaapi_device
+        )
+        last_rc: int | None = None
+        last_os_exc: OSError | None = None
         try:
-            self._launch_proc(w, h)
-            if self._proc is not None and read_exact_into(
-                self._proc.stdout, self._ring[0], self._frame_bytes
-            ):
-                self._primed_slot = 0
-                self._slot = 1
-                return
-            rc = self._proc.poll() if self._proc is not None else None
-            self._cleanup_proc()
+            for hw in candidates:
+                self._resolved_hwaccel = hw
+                self._stderr_lines.clear()
+                last_os_exc = None
+                try:
+                    self._launch_proc(w, h)
+                except OSError as exc:
+                    self._cleanup_proc()
+                    last_os_exc = exc
+                    if hw != "none":
+                        continue
+                    raise AppError(
+                        "CV_INGEST_002",
+                        f"Failed to launch SharedCpuFFmpegMultiSource: {exc}",
+                        details={"num_cams": self._num_cams},
+                        registry=self._registry,
+                    ) from exc
+                if self._proc is not None and read_exact_into(
+                    self._proc.stdout, self._ring[0], self._frame_bytes
+                ):
+                    self._primed_slot = 0
+                    self._slot = 1
+                    self._active_kind = f"ffmpeg_{hw}" if hw != "none" else "ffmpeg_cpu"
+                    return
+                proc_ref = self._proc
+                self._cleanup_proc()
+                last_rc = proc_ref.returncode if proc_ref is not None else None
+                if hw != "none" and self._logger is not None:
+                    self._logger.warning(
+                        f"SharedCpuFFmpegMultiSource {hw} failed; falling back cleanly to CPU",
+                        context={"exit_code": last_rc, "stderr": "; ".join(self._stderr_lines)},
+                    )
+            if last_os_exc is not None:
+                raise AppError(
+                    "CV_INGEST_002",
+                    f"Failed to launch SharedCpuFFmpegMultiSource: {last_os_exc}",
+                    details={"num_cams": self._num_cams},
+                    registry=self._registry,
+                ) from last_os_exc
             tail = "; ".join(self._stderr_lines)
             raise AppError(
                 "CV_INGEST_002",
-                f"SharedCpuFFmpegMultiSource produced no frames (exit={rc}): {tail}",
+                f"SharedCpuFFmpegMultiSource produced no frames (exit={last_rc}): {tail}",
                 details={"num_cams": self._num_cams},
                 registry=self._registry,
             )
         except AppError:
             self._cleanup_proc()
             raise
-        except OSError as exc:
-            self._cleanup_proc()
-            raise AppError(
-                "CV_INGEST_002",
-                f"Failed to launch SharedCpuFFmpegMultiSource: {exc}",
-                details={"num_cams": self._num_cams},
-                registry=self._registry,
-            ) from exc
         except Exception:
             self._cleanup_proc()
             raise
@@ -743,6 +1055,8 @@ class SharedCpuFFmpegMultiSource:
     def close(self) -> None:
         self._closed = True
         self._primed_slot = None
+        self._resolved_hwaccel = "none"
+        self._active_kind = "unopened"
         self._cleanup_proc()
 
     def __enter__(self) -> Self:
