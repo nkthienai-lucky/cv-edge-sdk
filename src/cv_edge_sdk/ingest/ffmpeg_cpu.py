@@ -18,7 +18,12 @@ from typing import Literal, Self
 import cv2
 import numpy as np
 
-from cv_edge_sdk.ingest._pipe_utils import cleanup_subprocess, drain_stderr, read_exact_into
+from cv_edge_sdk.ingest._pipe_utils import (
+    cleanup_subprocess,
+    decoder_exit_error,
+    drain_stderr,
+    read_exact_into,
+)
 from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
 from cv_edge_sdk.ingest.protocol import VideoFrame, probe_video_stream, probe_video_stream_batch
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
@@ -311,17 +316,37 @@ class FFmpegCpuSource:
             slot = self._primed_slot
             self._primed_slot = None
             return slot
-        if self._proc is None:
+        proc = self._proc
+        if proc is None:
             return None
         slot = self._slot
         buf = self._ring[slot]
-        if read_exact_into(self._proc.stdout, buf, self._frame_bytes):
+        try:
+            got_frame = read_exact_into(proc.stdout, buf, self._frame_bytes)
+        except (OSError, ValueError):
+            if not self._closed_now():
+                raise
+            got_frame = False
+        if got_frame:
             self._slot ^= 1
             return slot
-        if self._is_live and not self._closed and self._reconnect_stream(slot):
-            self._slot ^= 1
-            return slot
+        error: AppError | None = None
+        if self._is_live:
+            if not self._closed and self._reconnect_stream(slot):
+                self._slot ^= 1
+                return slot
+        elif not self._closed:
+            error = decoder_exit_error(
+                proc,
+                self._stderr_thread,
+                self._stderr_lines,
+                label="FFmpeg CPU",
+                details={"source_uri": self._safe_uri},
+                registry=self._registry,
+            )
         self._cleanup_proc()
+        if error is not None and not self._closed_now():
+            raise error
         return None
 
     def _reconnect_stream(self, target_slot: int) -> bool:
@@ -514,6 +539,10 @@ class FFmpegCpuSource:
             if frame is None:
                 break
             yield frame
+
+    def _closed_now(self) -> bool:
+        """Re-read ``_closed``: ``close()`` may run on another thread while we wait on FFmpeg."""
+        return self._closed
 
     def close(self) -> None:
         self._closed = True
@@ -1008,17 +1037,33 @@ class SharedCpuFFmpegMultiSource:
             slot = self._primed_slot
             self._primed_slot = None
         else:
-            if self._proc is None:
+            proc = self._proc
+            if proc is None:
                 return None
             slot = self._slot
-            if not read_exact_into(self._proc.stdout, self._ring[slot], self._frame_bytes):
-                if self._has_live and not self._closed and self._reconnect_stream(slot):
-                    self._slot ^= 1
-                else:
-                    self._cleanup_proc()
-                    return None
-            else:
+            try:
+                got_frame = read_exact_into(proc.stdout, self._ring[slot], self._frame_bytes)
+            except (OSError, ValueError):
+                if not self._closed_now():
+                    raise
+                got_frame = False
+            if got_frame or (self._has_live and not self._closed and self._reconnect_stream(slot)):
                 self._slot ^= 1
+            else:
+                error: AppError | None = None
+                if not self._has_live and not self._closed:
+                    error = decoder_exit_error(
+                        proc,
+                        self._stderr_thread,
+                        self._stderr_lines,
+                        label="SharedCpuFFmpegMultiSource",
+                        details={"num_cams": self._num_cams},
+                        registry=self._registry,
+                    )
+                self._cleanup_proc()
+                if error is not None and not self._closed_now():
+                    raise error
+                return None
 
         stacked_h = self._height * self._num_cams
         if self._output_pix_fmt == "nv12":
@@ -1051,6 +1096,10 @@ class SharedCpuFFmpegMultiSource:
         """Convenience wrapper returning contiguous NV12 frames for all ``N`` cameras."""
         tick = self.read_tick()
         return None if tick is None else tick.extract_nv12()
+
+    def _closed_now(self) -> bool:
+        """Re-read ``_closed``: ``close()`` may run on another thread while we wait on FFmpeg."""
+        return self._closed
 
     def close(self) -> None:
         self._closed = True

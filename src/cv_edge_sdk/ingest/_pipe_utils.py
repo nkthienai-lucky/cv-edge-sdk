@@ -5,8 +5,9 @@ from __future__ import annotations
 import subprocess
 import threading
 from collections import deque
-from typing import IO
+from typing import IO, Any
 
+from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
 from cv_edge_sdk.observability.logging import scrub_secrets
 
 
@@ -49,6 +50,38 @@ def read_exact_into(stdout: IO[bytes] | None, buf: bytearray, frame_bytes: int) 
         remaining -= len(chunk)
     buf[:] = b"".join(chunks)
     return True
+
+
+def decoder_exit_error(
+    proc: subprocess.Popen[bytes],
+    stderr_thread: threading.Thread | None,
+    tail: deque[str],
+    *,
+    label: str,
+    details: dict[str, Any],
+    registry: ErrorRegistry | None,
+    exit_timeout: float = 5.0,
+) -> AppError | None:
+    """Return ``CV_INGEST_002`` if a child whose stdout hit EOF exited abnormally, else ``None``.
+
+    Must run before ``cleanup_subprocess``: cleanup terminates a child that is still shutting
+    down (replacing its real exit status with ours) and closes stderr under the drainer.
+    """
+    try:
+        rc = proc.wait(timeout=exit_timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    if rc == 0:
+        return None
+    if stderr_thread is not None:
+        stderr_thread.join(timeout=1.0)
+    stderr_tail = str(scrub_secrets("; ".join(tail)))
+    return AppError(
+        "CV_INGEST_002",
+        f"{label} terminated mid-stream (exit={rc}): {stderr_tail}",
+        details={**details, "exit_code": rc},
+        registry=registry,
+    )
 
 
 def cleanup_subprocess(

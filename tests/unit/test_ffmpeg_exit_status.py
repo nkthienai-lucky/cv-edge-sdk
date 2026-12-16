@@ -1,0 +1,169 @@
+"""A mid-stream FFmpeg crash must surface as CV_INGEST_002, not as a clean end of stream."""
+
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from cv_edge_sdk.ingest import FFmpegCpuSource, FFmpegNvdecSource, SharedCpuFFmpegMultiSource
+from cv_edge_sdk.observability.errors import AppError
+
+_W, _H = 16, 8
+_NV12_BYTES = _W * _H * 3 // 2
+
+
+def _stub_ffmpeg(tmp_path: Path, *, frame_bytes: int, ending: str) -> str:
+    """Write an executable that emits 3 frames on stdout and then runs ``ending``."""
+    script = tmp_path / "ffmpeg-stub"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys, time\n"
+        f"os.write(1, bytes({frame_bytes}) * 3)\n"
+        "sys.stderr.write('rtsp://admin:hunter2@10.0.0.9/ch1: Invalid data found\\n')\n"
+        "sys.stderr.flush()\n"
+        f"{ending}\n"
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+def _single(ffmpeg_bin: str, uri: str = "clip.mp4", **kw: Any) -> FFmpegCpuSource:
+    src = FFmpegCpuSource(uri, ffmpeg_bin=ffmpeg_bin, **kw)
+    with patch("cv_edge_sdk.ingest.ffmpeg_cpu.probe_video_stream", return_value=(_W, _H, 30.0)):
+        src.open()
+    return src
+
+
+def _multi(
+    ffmpeg_bin: str, uris: tuple[str, str] = ("a.mp4", "b.mp4"), **kw: Any
+) -> SharedCpuFFmpegMultiSource:
+    src = SharedCpuFFmpegMultiSource(uris, ffmpeg_bin=ffmpeg_bin, **kw)
+    with patch(
+        "cv_edge_sdk.ingest.ffmpeg_cpu.probe_video_stream_batch",
+        return_value=[(_W, _H, 30.0)] * 2,
+    ):
+        src.open()
+    return src
+
+
+def _nvdec(ffmpeg_bin: str, pix_fmt: Any) -> FFmpegNvdecSource:
+    src = FFmpegNvdecSource(
+        "clip.mp4", ffmpeg_bin=ffmpeg_bin, output_pix_fmt=pix_fmt, allow_cpu_fallback=False
+    )
+    with patch("cv_edge_sdk.ingest.ffmpeg_nvdec.probe_video_stream", return_value=(_W, _H, 30.0)):
+        src.open()
+    return src
+
+
+# (id, frame bytes, open the source, read one item)
+_Case = tuple[int, Callable[[str], Any], Callable[[Any], Any]]
+_CASES: dict[str, _Case] = {
+    "cpu-read": (_NV12_BYTES, _single, lambda s: s.read()),
+    "cpu-read_nv12_bytes": (_NV12_BYTES, _single, lambda s: s.read_nv12_bytes()),
+    "cpu-read_luma_y": (_NV12_BYTES, _single, lambda s: s.read_luma_y()),
+    "multi-read_tick": (_NV12_BYTES * 2, _multi, lambda s: s.read_tick()),
+    "multi-read_batch_bgr": (_NV12_BYTES * 2, _multi, lambda s: s.read_batch_bgr()),
+    "multi-read_batch_nv12": (_NV12_BYTES * 2, _multi, lambda s: s.read_batch_nv12()),
+    "nvdec-read-bgr24": (_W * _H * 3, lambda b: _nvdec(b, "bgr24"), lambda s: s.read()),
+    "nvdec-read-nv12": (_NV12_BYTES, lambda b: _nvdec(b, "nv12"), lambda s: s.read()),
+    "nvdec-read_nv12_bytes": (
+        _NV12_BYTES,
+        lambda b: _nvdec(b, "nv12"),
+        lambda s: s.read_nv12_bytes(),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", _CASES)
+@pytest.mark.parametrize(
+    ("ending", "exit_text"),
+    [
+        ("sys.exit(1)", "exit=1"),
+        ("os.write(1, b'partial'); sys.exit(1)", "exit=1"),
+        ("os.kill(os.getpid(), signal.SIGKILL)", "exit=-9"),
+    ],
+    ids=["exit1", "exit1-mid-frame", "external-sigkill"],
+)
+def test_crash_after_frames_raises_cv_ingest_002(
+    tmp_path: Path, case: str, ending: str, exit_text: str
+) -> None:
+    frame_bytes, open_src, read = _CASES[case]
+    src = open_src(_stub_ffmpeg(tmp_path, frame_bytes=frame_bytes, ending=ending))
+    try:
+        for _ in range(3):
+            assert read(src) is not None
+        with pytest.raises(AppError) as exc_info:
+            read(src)
+        err = exc_info.value
+        assert err.code_str == "CV_INGEST_002"
+        assert exit_text in err.message
+        assert "Invalid data found" in err.message
+        assert "hunter2" not in f"{err} {err.details}"
+    finally:
+        src.close()
+
+
+@pytest.mark.parametrize("case", _CASES)
+def test_exit_zero_stays_clean_eof(tmp_path: Path, case: str) -> None:
+    frame_bytes, open_src, read = _CASES[case]
+    src = open_src(_stub_ffmpeg(tmp_path, frame_bytes=frame_bytes, ending="sys.exit(0)"))
+    try:
+        for _ in range(3):
+            assert read(src) is not None
+        assert read(src) is None
+        assert read(src) is None
+    finally:
+        src.close()
+
+
+@pytest.mark.parametrize("case", _CASES)
+def test_own_close_during_blocked_read_does_not_raise(tmp_path: Path, case: str) -> None:
+    frame_bytes, open_src, read = _CASES[case]
+    src = open_src(_stub_ffmpeg(tmp_path, frame_bytes=frame_bytes, ending="time.sleep(60)"))
+    for _ in range(3):
+        assert read(src) is not None
+
+    outcome: list[object] = []
+
+    def _reader() -> None:
+        try:
+            outcome.append(read(src))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    assert not outcome, "reader should be blocked waiting for frame 4"
+    src.close()
+    t.join(timeout=10.0)
+    assert outcome == [None]
+    assert read(src) is None
+
+
+@pytest.mark.parametrize("kind", ["cpu", "multi"])
+def test_live_source_still_reconnects_after_nonzero_exit(tmp_path: Path, kind: str) -> None:
+    frame_bytes = _NV12_BYTES * (2 if kind == "multi" else 1)
+    stub = _stub_ffmpeg(tmp_path, frame_bytes=frame_bytes, ending="sys.exit(1)")
+    kw: dict[str, Any] = {"max_reconnects": 1, "base_backoff_sec": 0.0}
+    src: Any
+    read: Callable[[], Any]
+    if kind == "cpu":
+        src = _single(stub, "rtsp://cam.invalid/live", **kw)
+        read = src.read
+    else:
+        src = _multi(stub, ("rtsp://cam.invalid/live", "b.mp4"), **kw)
+        read = src.read_tick
+    try:
+        # 3 frames per process: reading 7 crosses two crash + relaunch boundaries.
+        for _ in range(7):
+            assert read() is not None
+    finally:
+        src.close()

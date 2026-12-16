@@ -32,7 +32,7 @@ Kiểm toán mã nguồn thực tế giữa P1 (`common/errors.py`) và P2 (`src
 | Code | Severity | Retryable | HTTP | Ý nghĩa dùng chung trong SDK |
 |---|---|---|---|---|
 | `CV_INGEST_001` | `P1` | `True` | `503` | Không mở được nguồn video / mất kết nối RTSP sau backoff |
-| `CV_INGEST_002` | `P2` | `True` | `None` | Lỗi phần cứng `FFmpeg NVDEC`, tự động fallback sang CPU decode |
+| `CV_INGEST_002` | `P2` | `True` | `None` | Lỗi decode `FFmpeg`: NVDEC không mở được (tự động fallback sang CPU decode nếu cho phép), hoặc tiến trình FFmpeg của nguồn non-live thoát bất thường giữa luồng (kèm exit code + stderr tail đã scrub) |
 | `CV_INGEST_003` | `P1` | `True` | `503` | Frame drop / đọc frame rỗng kéo dài từ luồng video |
 | `CV_INGEST_004` | `P1` | `False` | `None` | Sai kích thước/FPS hoặc metadata luồng không hợp lệ |
 | `CV_MODEL_001` | `P0` | `False` | `None` | Không tìm thấy hoặc không nạp được artifact model / engine / meta |

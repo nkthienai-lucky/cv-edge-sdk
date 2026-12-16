@@ -15,6 +15,7 @@ from typing import Literal, Self
 import cv2
 import numpy as np
 
+from cv_edge_sdk.ingest._pipe_utils import decoder_exit_error
 from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource, is_live_stream_uri
 from cv_edge_sdk.ingest.protocol import VideoFrame, probe_video_stream
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
@@ -163,6 +164,30 @@ class FFmpegNvdecSource:
         self._read_buf[:] = b"".join(chunks)
         return True
 
+    def _read_next_into_buf(self) -> bool:
+        """Fill ``_read_buf``; on end of stream raise if a non-live FFmpeg child failed."""
+        proc = self._proc
+        try:
+            if self._read_exact_into_buf():
+                return True
+        except (OSError, ValueError):
+            if not self._closed_now():
+                raise
+        if proc is None or self._is_live or self._closed:
+            return False
+        error = decoder_exit_error(
+            proc,
+            self._stderr_thread,
+            self._stderr_lines,
+            label="FFmpeg NVDEC",
+            details={"source_uri": self._safe_uri},
+            registry=self._registry,
+        )
+        self._cleanup_proc()
+        if error is not None and not self._closed_now():
+            raise error
+        return False
+
     def read_nv12_bytes(self) -> tuple[int, np.ndarray] | None:
         """Read next raw NV12 ``(H*3//2, W)`` frame array when ``output_pix_fmt='nv12'``."""
         if self._output_pix_fmt != "nv12":
@@ -197,7 +222,7 @@ class FFmpegNvdecSource:
             nv12 = np.vstack([y_plane, uv_plane])
             self._frame_idx = vf.frame_idx + 1
             return vf.frame_idx, nv12
-        if not self._read_exact_into_buf() and not (
+        if not self._read_next_into_buf() and not (
             self._is_live and not self._closed and self._reconnect_stream()
         ):
             return None
@@ -403,7 +428,7 @@ class FFmpegNvdecSource:
             return first_frame
         if self._fallback is not None:
             return self._fallback.read()
-        frame = self._read_raw_frame()
+        frame = self._frame_from_read_buf() if self._read_next_into_buf() else None
         if frame is None and self._is_live and not self._closed:
             frame = self._reconnect_nvdec()
             if frame is None and self._allow_cpu_fallback and not self._closed:
@@ -433,6 +458,10 @@ class FFmpegNvdecSource:
             if frame is None:
                 break
             yield frame
+
+    def _closed_now(self) -> bool:
+        """Re-read ``_closed``: ``close()`` may run on another thread while we wait on FFmpeg."""
+        return self._closed
 
     def close(self) -> None:
         self._closed = True
