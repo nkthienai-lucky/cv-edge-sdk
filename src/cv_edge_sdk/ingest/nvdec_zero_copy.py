@@ -10,6 +10,7 @@ import random
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,20 @@ def is_zero_copy_nvdec_available() -> bool:
 
 
 class ZeroCopyNvdecMultiSource:
-    """Decode N streams via NVDEC into preallocated CUDA ring buffers (zero host copies)."""
+    """Decode N streams via NVDEC into preallocated CUDA ring buffers (zero host copies).
+
+    Buffer lifetime contract: in NV12-native mode the frames from ``read_batch()`` and the
+    tensor from ``last_packed_nv12`` alias a ring slot. A slot is not reused while any of
+    those tensor objects is still referenced, so queued or in-process batches stay valid;
+    ``ring_slots`` is the initial slot count and the ring grows when every slot is held.
+    ``read_batch()`` never blocks waiting for a consumer. Consumers must:
+
+    - drop batches they no longer need (every retained batch retains VRAM);
+    - keep the returned tensor itself alive (or clone) while using a view derived from it,
+      because a derived view alone does not pin the slot;
+    - finish or synchronize their own CUDA work on a frame before dropping it, because
+      only Python references are tracked, not kernels in flight on other streams.
+    """
 
     is_cuda_zero_copy: bool = True
 
@@ -110,6 +124,8 @@ class ZeroCopyNvdecMultiSource:
         self._decode_stream: Any = None
         self._slot_events: list[Any] = []
         self._ring_nv12: list[Any] = []
+        self._slot_refs: list[list[weakref.ref[Any]]] = []
+        self._slot_refs_lock = threading.Lock()
         self._ready_event: Any = None
         self._has_ready_event = False
         self._slot_idx = 0
@@ -145,16 +161,45 @@ class ZeroCopyNvdecMultiSource:
 
         self._ring_nv12 = []
         if self._use_nv12_native and hasattr(torch, "empty") and hasattr(torch, "uint8"):
-            exp_h = (self._height * 3) // 2
-            device_str = f"cuda:{self._device_id}"
-            self._ring_nv12 = [
-                torch.empty(
-                    (n_cams, exp_h, self._width),
-                    dtype=torch.uint8,
-                    device=device_str,
-                )
-                for _ in range(self._ring_slots)
-            ]
+            self._ring_nv12 = [self._alloc_slot_buffer() for _ in range(self._ring_slots)]
+        self._slot_refs = [[] for _ in self._ring_nv12]
+
+    def _alloc_slot_buffer(self) -> Any:
+        return self._torch.empty(
+            (len(self._cam_ids), (self._height * 3) // 2, self._width),
+            dtype=self._torch.uint8,
+            device=f"cuda:{self._device_id}",
+        )
+
+    def _pin_slot(self, slot: int, handed_out: Any) -> None:
+        with self._slot_refs_lock:
+            self._slot_refs[slot].append(weakref.ref(handed_out))
+
+    def _acquire_slot(self) -> int:
+        """Return the next ring slot no consumer still references, growing the ring if none."""
+        n_slots = len(self._ring_nv12)
+        with self._slot_refs_lock:
+            for offset in range(n_slots):
+                slot = (self._slot_idx + offset) % n_slots
+                refs = self._slot_refs[slot]
+                refs[:] = [r for r in refs if r() is not None]
+                if not refs:
+                    self._slot_idx = (slot + 1) % n_slots
+                    return slot
+        # Allocate on the decode stream so the caching allocator orders reuse against it.
+        with self._torch.cuda.stream(self._decode_stream):
+            buf = self._alloc_slot_buffer()
+        event = self._torch.cuda.Event()
+        with self._slot_refs_lock:
+            self._ring_nv12.append(buf)
+            self._slot_events.append(event)
+            self._slot_refs.append([])
+            self._slot_idx = 0
+        self._logger.warning(
+            "nvdec_ring_grown",
+            context={"ring_slots": n_slots + 1, "configured": self._ring_slots},
+        )
+        return n_slots
 
     def _open_decoder(self, uri: str) -> Any:
         color_type = (
@@ -252,10 +297,16 @@ class ZeroCopyNvdecMultiSource:
 
     @property
     def last_packed_nv12(self) -> Any | None:
-        """Return the active ring slot tensor ``(N, H*3//2, W)`` for batched Triton/MotionGate."""
-        if not self._ring_nv12 or self._last_slot_idx is None:
+        """Return a view of the active ring slot ``(N, H*3//2, W)`` for Triton/MotionGate.
+
+        The slot is not reused while the returned tensor object is referenced.
+        """
+        slot = self._last_slot_idx
+        if not self._ring_nv12 or slot is None:
             return None
-        return self._ring_nv12[self._last_slot_idx]
+        view = self._ring_nv12[slot][:]
+        self._pin_slot(slot, view)
+        return view
 
     def _copy_frame_to_slot(
         self,
@@ -336,8 +387,7 @@ class ZeroCopyNvdecMultiSource:
             eos_snapshot = set(self._eos_cams)
 
         torch = self._torch
-        slot = self._slot_idx
-        self._slot_idx = (slot + 1) % self._ring_slots
+        slot = self._acquire_slot() if self._ring_nv12 else 0
         slot_buf = self._ring_nv12[slot] if self._ring_nv12 else None
         slot_event = self._slot_events[slot] if self._ring_nv12 else self._slot_events[0]
 
@@ -412,7 +462,10 @@ class ZeroCopyNvdecMultiSource:
                     frames[cid] = None
                 else:
                     raw_t = torch.from_dlpack(frs[0])
-                    frames[cid] = self._copy_frame_to_slot(raw_t, cam_i, slot_buf)
+                    frame = self._copy_frame_to_slot(raw_t, cam_i, slot_buf)
+                    if slot_buf is not None and raw_t.ndim == 2:
+                        self._pin_slot(slot, frame)
+                    frames[cid] = frame
 
                 cam_fi = self._cam_frame_idx[cam_i]
                 self._cam_frame_idx[cam_i] = cam_fi + 1
@@ -461,6 +514,7 @@ class ZeroCopyNvdecMultiSource:
                     dec.end()
         self._decoders.clear()
         self._ring_nv12.clear()
+        self._slot_refs.clear()
         self._slot_events.clear()
         self._has_ready_event = False
         self._last_slot_idx = None
