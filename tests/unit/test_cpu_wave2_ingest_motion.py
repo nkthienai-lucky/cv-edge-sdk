@@ -91,7 +91,8 @@ def test_probe_batch_and_ffmpeg_cpu_sources(tmp_path: Path) -> None:
     ) as src:
         assert src.active_kind == "ffmpeg_cpu"
         cmd = src._build_cmd(64, 64)
-        assert "-threads" in cmd and "-skip_frame" in cmd and "fast_bilinear" in " ".join(cmd)
+        assert "-threads" in cmd and "-skip_frame" in cmd and "scale=" not in " ".join(cmd)
+        assert src._sws_flags == "fast_bilinear"
         idx0, y0 = src.read_luma_y() or (-1, np.empty(0))
         assert idx0 == 0 and y0.shape == (64, 64)
         idx1, nv12_1 = src.read_nv12_bytes() or (-1, np.empty(0))

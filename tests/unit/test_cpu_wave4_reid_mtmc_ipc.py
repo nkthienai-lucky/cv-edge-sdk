@@ -19,7 +19,7 @@ from cv_edge_sdk.runtime.shm_ipc import ShmLatestSlot
 
 
 def test_version_bumped_to_0_5_0() -> None:
-    assert __version__ == "0.5.0"
+    assert tuple(int(p) for p in __version__.split(".")) >= (0, 5, 0)
 
 
 def test_compute_crop_sharpness_downscales_and_returns_finite_value() -> None:
