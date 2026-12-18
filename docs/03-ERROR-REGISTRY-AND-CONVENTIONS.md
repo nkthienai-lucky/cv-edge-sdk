@@ -31,9 +31,9 @@ Kiểm toán mã nguồn thực tế giữa P1 (`common/errors.py`) và P2 (`src
 
 | Code | Severity | Retryable | HTTP | Ý nghĩa dùng chung trong SDK |
 |---|---|---|---|---|
-| `CV_INGEST_001` | `P1` | `True` | `503` | Không mở được nguồn video / mất kết nối RTSP sau backoff |
+| `CV_INGEST_001` | `P1` | `True` | `503` | Không mở được nguồn video / mất kết nối RTSP sau backoff; `ZeroCopyNvdecMultiSource` cũng dùng mã này khi decoder NVDEC không mở được (file hỏng/thiếu/không hỗ trợ, thông điệp đã scrub, không chain exception gốc) |
 | `CV_INGEST_002` | `P2` | `True` | `None` | Lỗi decode `FFmpeg`: NVDEC không mở được (tự động fallback sang CPU decode nếu cho phép), hoặc tiến trình FFmpeg của nguồn non-live thoát bất thường giữa luồng (kèm exit code + stderr tail đã scrub). FFmpeg nhận `SIGINT`/`SIGTERM` (kể cả Ctrl-C gửi tới cả process group) thoát với mã `255`, nên cũng ra mã lỗi này trừ khi nguồn đã được `close()` trước |
-| `CV_INGEST_003` | `P1` | `True` | `503` | Frame drop / đọc frame rỗng kéo dài từ luồng video |
+| `CV_INGEST_003` | `P1` | `True` | `503` | Frame drop / đọc frame rỗng kéo dài từ luồng video; `ZeroCopyNvdecMultiSource` log mức `WARNING` (`nvdec_early_eos`, không raise) khi nguồn non-live kết thúc sớm hơn số frame trong header quá `2` frame (file bị cắt/hỏng) |
 | `CV_INGEST_004` | `P1` | `False` | `None` | Sai kích thước/FPS hoặc metadata luồng không hợp lệ |
 | `CV_MODEL_001` | `P0` | `False` | `None` | Không tìm thấy hoặc không nạp được artifact model / engine / meta |
 | `CV_MODEL_002` | `P0` | `False` | `None` | Lỗi runtime inference / CUDA / OpenVINO / shape không hợp lệ |

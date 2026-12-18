@@ -16,9 +16,13 @@ from pathlib import Path
 from typing import Any
 
 from cv_edge_sdk.inference.nv12_triton import nv12_resize_gpu, nv12_to_rgb_chw
+from cv_edge_sdk.ingest._pipe_utils import describe_source_uri, format_stderr_tail
 from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import StructuredLogger
+
+# Header frame counts can over-count by a frame or two (VFR, edit lists); warn only past this.
+_EARLY_EOS_TOLERANCE_FRAMES = 2
 
 # Slots allowed beyond ``ring_slots + num_cams`` by default; see ``max_ring_slots``.
 _DEFAULT_RING_HEADROOM = 8
@@ -165,6 +169,7 @@ class ZeroCopyNvdecMultiSource:
         self._fps_by_cam: dict[str, float] = {}
         self._dur_by_cam: dict[str, float] = {}
         self._src_wh: list[tuple[int, int]] = []
+        self._expected_frames: list[int] = []
         self._reconnect_lock = threading.Lock()
         self._reconnect_threads: dict[int, threading.Thread] = {}
         self._pending_decoders: dict[int, Any] = {}
@@ -181,7 +186,19 @@ class ZeroCopyNvdecMultiSource:
         self._last_slot_idx: int | None = None
         try:
             for cid, uri in zip(self._cam_ids, self._uris, strict=True):
-                dec = self._open_decoder(uri)
+                try:
+                    dec = self._open_decoder(uri)
+                except Exception as exc:
+                    # PyNvVCException is not an AppError; surface the registry code instead.
+                    # ``from None``: the original exception text embeds the raw URI (possibly
+                    # with credentials) and would reappear in any traceback via __cause__.
+                    reason = format_stderr_tail([str(exc).replace(uri, "<input>")[:300]])
+                    raise AppError(
+                        "CV_INGEST_001",
+                        f"Failed to open NVDEC source {describe_source_uri(uri)} "
+                        f"(cam {cid}): {type(exc).__name__}: {reason}",
+                        details={"source_uri": describe_source_uri(uri), "cam_id": cid},
+                    ) from None
                 md = dec.get_stream_metadata()
                 raw_fps = float(getattr(md, "average_fps", 0.0) or 0.0)
                 fps = raw_fps if 1.0 <= raw_fps <= 120.0 else 30.0
@@ -195,7 +212,8 @@ class ZeroCopyNvdecMultiSource:
                 self._fps_by_cam[cid] = fps
                 self._dur_by_cam[cid] = dur
                 self._src_wh.append((mw, mh))
-        except Exception:
+                self._expected_frames.append(n_frames)
+        except BaseException:
             self.close()
             raise
 
@@ -257,6 +275,24 @@ class ZeroCopyNvdecMultiSource:
             context={"ring_slots": n_slots + 1, "configured": self._ring_slots},
         )
         return n_slots
+
+    def _mark_eos(self, cam_i: int) -> None:
+        """Record end of a non-live, non-looping stream; warn if it ended before its header says.
+
+        A truncated or corrupt file makes NVDEC stop early without an error, which is
+        otherwise indistinguishable from a normal end of file.
+        """
+        with self._reconnect_lock:
+            self._eos_cams.add(cam_i)
+        expected = self._expected_frames[cam_i] if cam_i < len(self._expected_frames) else 0
+        decoded = self._cam_frame_idx[cam_i]
+        if expected > 0 and decoded < expected - _EARLY_EOS_TOLERANCE_FRAMES:
+            self._logger.warning(
+                "nvdec_early_eos",
+                cam_id=self._cam_ids[cam_i],
+                error_code="CV_INGEST_003",
+                context={"frames_decoded": decoded, "frames_expected": expected},
+            )
 
     def _open_decoder(self, uri: str) -> Any:
         color_type = (
@@ -479,8 +515,7 @@ class ZeroCopyNvdecMultiSource:
                         if self._is_live[cam_i] and self._max_rtsp_reconnects > 0:
                             self._schedule_live_reconnect(cam_i)
                         else:
-                            with self._reconnect_lock:
-                                self._eos_cams.add(cam_i)
+                            self._mark_eos(cam_i)
                             eos_snapshot.add(cam_i)
                         frames[cid] = None
                         clip_t[cid] = float(self._cam_frame_idx[cam_i]) / fps

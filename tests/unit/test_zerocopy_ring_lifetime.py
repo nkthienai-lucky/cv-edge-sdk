@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import sys
+import traceback
 import types
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -83,7 +84,9 @@ def src() -> Iterator[ZeroCopyNvdecMultiSource]:
 
 
 @contextmanager
-def _source(n_cams: int = 2, **kwargs: Any) -> Iterator[ZeroCopyNvdecMultiSource]:
+def _source(
+    n_cams: int = 2, decoder_cls: type = _Decoder, **kwargs: Any
+) -> Iterator[ZeroCopyNvdecMultiSource]:
     fake_torch = types.ModuleType("torch")
     fake_torch.uint8 = "uint8"  # type: ignore[attr-defined]
     fake_torch.zeros = lambda *_a, **_k: _Tensor(np.zeros(1))  # type: ignore[attr-defined]
@@ -98,7 +101,7 @@ def _source(n_cams: int = 2, **kwargs: Any) -> Iterator[ZeroCopyNvdecMultiSource
     )
     fake_nvc = types.ModuleType("PyNvVideoCodec")
     fake_nvc.OutputColorType = types.SimpleNamespace(NATIVE="NATIVE", RGBP="RGBP")  # type: ignore[attr-defined]
-    fake_nvc.ThreadedDecoder = _Decoder  # type: ignore[attr-defined]
+    fake_nvc.ThreadedDecoder = decoder_cls  # type: ignore[attr-defined]
     with (
         patch.dict(sys.modules, {"torch": fake_torch, "PyNvVideoCodec": fake_nvc}),
         patch(
@@ -328,3 +331,118 @@ def test_default_max_ring_slots_fits_32_staggered_cameras_with_pipeline_in_fligh
         assert len(latest) == n_cams
         assert reid_running is not None
         assert n_cams <= peak <= 3 + n_cams + 8
+
+
+class _OpenFails(_Decoder):
+    """Mimics ``PyNvVCException`` from a corrupt/missing file, with the URI in the message."""
+
+    def __init__(self, uri: str, **_kw: Any) -> None:
+        raise RuntimeError(f"CreateFormatContext: avformat_open_input({uri}) returned error")
+
+
+def test_decoder_open_failure_is_wrapped_as_cv_ingest_001() -> None:
+    with pytest.raises(AppError) as exc_info, _source(1, decoder_cls=_OpenFails):
+        pass
+    assert exc_info.value.code_str == "CV_INGEST_001"
+    assert exc_info.value.__cause__ is None
+
+
+def test_decoder_open_failure_never_leaks_uri_credentials() -> None:
+    uri = "rtsp://user:s3cret@cam.example:554/stream?key=abc"
+    fake_torch = types.ModuleType("torch")
+    fake_nvc = types.ModuleType("PyNvVideoCodec")
+    fake_nvc.OutputColorType = types.SimpleNamespace(NATIVE="NATIVE", RGBP="RGBP")  # type: ignore[attr-defined]
+    fake_nvc.ThreadedDecoder = _OpenFails  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        init=lambda: None, set_device=lambda _d: None
+    )
+    fake_torch.zeros = lambda *_a, **_k: _Tensor(np.zeros(1))  # type: ignore[attr-defined]
+    with (
+        patch.dict(sys.modules, {"torch": fake_torch, "PyNvVideoCodec": fake_nvc}),
+        patch(
+            "cv_edge_sdk.ingest.nvdec_zero_copy.importlib.util.find_spec",
+            return_value=object(),
+        ),
+        pytest.raises(AppError) as exc_info,
+    ):
+        ZeroCopyNvdecMultiSource([("front", uri)], target_width=_W, target_height=_H)
+    err = exc_info.value
+    text = str(err) + repr(err.details) + "".join(traceback.format_exception(err))
+    assert err.__cause__ is None
+    assert exc_info.value.code_str == "CV_INGEST_001"
+    assert "s3cret" not in text and "key=abc" not in text and "user" not in text
+    assert "cam.example:554" in text
+
+
+class _TruncatedDecoder(_Decoder):
+    """Header says 250 frames, but decoding stops after 5 with no error (truncated file)."""
+
+    def get_batch_frames(self, n: int) -> list[_Tensor]:
+        return super().get_batch_frames(n) if self.n < 5 else []
+
+
+class _RecordingLogger:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, Any]]] = []
+
+    def warning(self, msg: str, **kw: Any) -> bool:
+        self.events.append((msg, kw))
+        return True
+
+
+def test_early_eos_before_header_frame_count_logs_warning_but_still_ends_cleanly() -> None:
+    log = _RecordingLogger()
+    with _source(1, decoder_cls=_TruncatedDecoder, logger=log) as source:  # type: ignore[arg-type]
+        n = 0
+        while (res := source.read_batch()) is not None and res[0]["c0"] is not None:
+            n += 1
+        assert n == 5
+        assert source.read_batch() is None
+    early = [kw for msg, kw in log.events if msg == "nvdec_early_eos"]
+    assert len(early) == 1
+    assert early[0]["error_code"] == "CV_INGEST_003"
+    assert early[0]["context"] == {"frames_decoded": 5, "frames_expected": 250}
+
+
+def test_complete_stream_does_not_log_early_eos() -> None:
+    class _Complete(_Decoder):
+        def get_batch_frames(self, n: int) -> list[_Tensor]:
+            return super().get_batch_frames(n) if self.n < 250 else []
+
+    log = _RecordingLogger()
+    with _source(1, decoder_cls=_Complete, logger=log) as source:  # type: ignore[arg-type]
+        while (res := source.read_batch()) is not None and res[0]["c0"] is not None:
+            pass
+    assert [m for m, _ in log.events if m == "nvdec_early_eos"] == []
+
+
+def _eos_events(decoder_cls: type, **kwargs: Any) -> list[str]:
+    log = _RecordingLogger()
+    with _source(1, decoder_cls=decoder_cls, logger=log, **kwargs) as source:  # type: ignore[arg-type]
+        while (res := source.read_batch()) is not None and res[0]["c0"] is not None:
+            pass
+    return [m for m, _ in log.events if m == "nvdec_early_eos"]
+
+
+def test_early_eos_tolerates_header_overcount_of_up_to_two_frames() -> None:
+    class _Short(_Decoder):  # header says 250, delivers 248
+        def get_batch_frames(self, n: int) -> list[_Tensor]:
+            return super().get_batch_frames(n) if self.n < 248 else []
+
+    assert _eos_events(_Short) == []
+
+
+def test_early_eos_warns_when_three_frames_short() -> None:
+    class _Short(_Decoder):  # delivers 247 of 250
+        def get_batch_frames(self, n: int) -> list[_Tensor]:
+            return super().get_batch_frames(n) if self.n < 247 else []
+
+    assert len(_eos_events(_Short)) == 1
+
+
+def test_early_eos_skipped_when_header_frame_count_unknown() -> None:
+    class _NoCount(_TruncatedDecoder):
+        def get_stream_metadata(self) -> Any:
+            return types.SimpleNamespace(average_fps=30.0, num_frames=0, width=_W, height=_H)
+
+    assert _eos_events(_NoCount) == []

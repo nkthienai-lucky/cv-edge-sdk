@@ -21,6 +21,9 @@ GPU_ALLOWED_FILES = {
     "src/cv_edge_sdk/ingest/gpu_motion_gate.py",
     "src/cv_edge_sdk/reid/gpu_zero_copy.py",
     "src/cv_edge_sdk/export/trt_builder.py",
+    # Manual real-GPU smoke script (not imported by the package or CI): torch/PyNvVideoCodec
+    # are imported lazily inside its functions.
+    "eval/smoke_nvdec.py",
 }
 QDRANT_ALLOWED_FILES = {
     "src/cv_edge_sdk/reid/qdrant_gallery.py",
