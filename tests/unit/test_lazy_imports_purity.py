@@ -30,7 +30,7 @@ def test_reid_and_tracking_imports_are_lazy_regarding_cv2_and_rust() -> None:
         "    assert RustMultiCamEngine is not None\n"
         "else:\n"
         "    assert RustMultiCamEngine is None\n"
-        "assert cv_edge_sdk.__version__ == '0.6.1'\n"
+        "assert cv_edge_sdk.__version__ == '0.6.2'\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
