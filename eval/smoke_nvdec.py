@@ -159,6 +159,8 @@ def check_correctness(
             if res is None or res[0]["c0"] is None:
                 break
             frame = res[0]["c0"]
+            # The slot is filled on the decode stream; order our default-stream reads after it.
+            torch.cuda.current_stream().wait_event(src.last_ready_event)
             shape_ok &= (
                 tuple(frame.shape) == ((h * 3) // 2, w) and str(frame.dtype) == "torch.uint8"
             )
@@ -337,6 +339,7 @@ def check_ring_limit(video: str) -> dict[str, Any]:
         max_ring_slots=3,
     ) as src:
         held = [src.read_batch() for _ in range(3)]
+        torch.cuda.synchronize()  # decode-stream copies must be done before checksumming
         sums = [int(b[0]["c0"].to(torch.int64).sum().item()) for b in held if b is not None]
         code = None
         try:
