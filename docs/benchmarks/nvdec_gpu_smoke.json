@@ -1,5 +1,5 @@
 {
-  "git_sha": "547cd27",
+  "git_sha": "d5acd22",
   "git_dirty": false,
   "cv_edge_sdk": "0.6.2",
   "gpu_idle_at_start": true,
@@ -18,10 +18,10 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 0.827,
-    "batches_per_sec": 1209.5,
-    "decode_fps_total": 1209.5,
-    "decode_fps_per_stream": 1209.5,
+    "wall_sec": 0.834,
+    "batches_per_sec": 1199.0,
+    "decode_fps_total": 1199.0,
+    "decode_fps_per_stream": 1199.0,
     "none_frames": 0,
     "vram_baseline_mb": 421,
     "vram_peak_mb": 486,
@@ -34,10 +34,10 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 1.625,
-    "batches_per_sec": 615.3,
-    "decode_fps_total": 2461.4,
-    "decode_fps_per_stream": 615.3,
+    "wall_sec": 1.623,
+    "batches_per_sec": 616.1,
+    "decode_fps_total": 2464.5,
+    "decode_fps_per_stream": 616.1,
     "none_frames": 0,
     "vram_baseline_mb": 421,
     "vram_peak_mb": 715,
@@ -51,21 +51,26 @@
         480
       ],
       "range": "full",
+      "color_range_resolved": "full",
+      "mean_abs_diff_if_limited_matrix_forced": {
+        "mean": 5.462228412454463,
+        "max": 6.086552660681759
+      },
       "cv2_frames": 80,
       "nvdec_frames": 80,
       "frame_count_equal": true,
       "shape_ok": true,
       "mean_abs_diff_vs_cv2": {
-        "mean": 5.462228412454463,
-        "max": 6.086552660681759
+        "mean": 0.13826329934296125,
+        "max": 0.14455828779599272
       },
       "mean_abs_diff_vs_cv2_nv12_same_bytes": {
-        "mean": 0.48874627976190477,
-        "max": 0.5223108574030705
+        "mean": 0.0,
+        "max": 0.0
       },
-      "colour_ok": false,
-      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "ok": false
+      "colour_ok": true,
+      "colour_finding": null,
+      "ok": true
     },
     {
       "video": "cows.mp4",
@@ -74,21 +79,26 @@
         480
       ],
       "range": "full",
+      "color_range_resolved": "full",
+      "mean_abs_diff_if_limited_matrix_forced": {
+        "mean": 6.355753913521587,
+        "max": 6.436125748113453
+      },
       "cv2_frames": 104,
       "nvdec_frames": 104,
       "frame_count_equal": true,
       "shape_ok": true,
       "mean_abs_diff_vs_cv2": {
-        "mean": 6.355753913521587,
-        "max": 6.436125748113453
+        "mean": 0.13369197116635642,
+        "max": 0.13918650793650794
       },
       "mean_abs_diff_vs_cv2_nv12_same_bytes": {
-        "mean": 0.4457496006100002,
-        "max": 0.44723116705698673
+        "mean": 0.0,
+        "max": 0.0
       },
-      "colour_ok": false,
-      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "ok": false
+      "colour_ok": true,
+      "colour_finding": null,
+      "ok": true
     },
     {
       "video": "dog.mp4",
@@ -97,21 +107,26 @@
         480
       ],
       "range": "full",
+      "color_range_resolved": "full",
+      "mean_abs_diff_if_limited_matrix_forced": {
+        "mean": 6.924890249587995,
+        "max": 7.666556075982306
+      },
       "cv2_frames": 60,
       "nvdec_frames": 60,
       "frame_count_equal": true,
       "shape_ok": true,
       "mean_abs_diff_vs_cv2": {
-        "mean": 6.924890249587995,
-        "max": 7.666556075982306
+        "mean": 0.11607937050047705,
+        "max": 0.12542935206869632
       },
       "mean_abs_diff_vs_cv2_nv12_same_bytes": {
-        "mean": 0.4418427714892879,
-        "max": 0.4475735102784283
+        "mean": 0.0,
+        "max": 0.0
       },
-      "colour_ok": false,
-      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "ok": false
+      "colour_ok": true,
+      "colour_finding": null,
+      "ok": true
     },
     {
       "video": "horsejump-high.mp4",
@@ -120,21 +135,26 @@
         480
       ],
       "range": "full",
+      "color_range_resolved": "full",
+      "mean_abs_diff_if_limited_matrix_forced": {
+        "mean": 10.661581950949778,
+        "max": 10.809890547749154
+      },
       "cv2_frames": 50,
       "nvdec_frames": 50,
       "frame_count_equal": true,
       "shape_ok": true,
       "mean_abs_diff_vs_cv2": {
-        "mean": 10.661581950949778,
-        "max": 10.809890547749154
+        "mean": 0.14679812321103303,
+        "max": 0.15089041764246683
       },
       "mean_abs_diff_vs_cv2_nv12_same_bytes": {
-        "mean": 0.43499352719229767,
-        "max": 0.4386872235232891
+        "mean": 0.0,
+        "max": 0.0
       },
-      "colour_ok": false,
-      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "ok": false
+      "colour_ok": true,
+      "colour_finding": null,
+      "ok": true
     },
     {
       "video": "bus.mp4 (transcoded to limited range)",
@@ -143,6 +163,11 @@
         480
       ],
       "range": "limited",
+      "color_range_resolved": "limited",
+      "mean_abs_diff_if_limited_matrix_forced": {
+        "mean": 0.4658874902419985,
+        "max": 0.4948672911787666
+      },
       "cv2_frames": 80,
       "nvdec_frames": 80,
       "frame_count_equal": true,
@@ -166,23 +191,36 @@
         480
       ],
       "range": "limited",
+      "color_range_resolved": "limited",
+      "mean_abs_diff_if_limited_matrix_forced": {
+        "mean": 1.0952296695546206,
+        "max": 1.343277577457265
+      },
       "cv2_frames": 80,
       "nvdec_frames": 80,
       "frame_count_equal": true,
       "shape_ok": true,
       "mean_abs_diff_vs_cv2": {
-        "mean": 2.192750974475828,
-        "max": 4.9460737179487175
+        "mean": 1.0952296695546206,
+        "max": 1.343277577457265
       },
       "mean_abs_diff_vs_cv2_nv12_same_bytes": {
-        "mean": 1.578124040130876,
-        "max": 4.46100343883547
+        "mean": 0.447418703258547,
+        "max": 0.457555422008547
       },
       "colour_ok": true,
       "colour_finding": null,
       "ok": true
     }
   ],
+  "bench_kernels": {
+    "iters": 300,
+    "full_range_flag_available": true,
+    "batch_to_rgb_scaled_limited_ms": 0.0449,
+    "letterbox_640_limited_ms": 0.0511,
+    "batch_to_rgb_scaled_full_ms": 0.0444,
+    "letterbox_640_full_ms": 0.0521
+  },
   "bench_1_stream": {
     "streams": 1,
     "target_wh": [
@@ -190,13 +228,13 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 0.67,
-    "batches_per_sec": 1493.2,
-    "decode_fps_total": 1493.2,
-    "decode_fps_per_stream": 1493.2,
+    "wall_sec": 0.713,
+    "batches_per_sec": 1401.8,
+    "decode_fps_total": 1401.8,
+    "decode_fps_per_stream": 1401.8,
     "none_frames": 0,
-    "vram_baseline_mb": 421,
-    "vram_peak_mb": 436,
+    "vram_baseline_mb": 441,
+    "vram_peak_mb": 456,
     "vram_delta_mb": 15
   },
   "bench_4_streams": {
@@ -206,18 +244,18 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 1.372,
-    "batches_per_sec": 728.9,
-    "decode_fps_total": 2915.4,
-    "decode_fps_per_stream": 728.9,
+    "wall_sec": 1.455,
+    "batches_per_sec": 687.4,
+    "decode_fps_total": 2749.7,
+    "decode_fps_per_stream": 687.4,
     "none_frames": 0,
-    "vram_baseline_mb": 421,
-    "vram_peak_mb": 484,
-    "vram_delta_mb": 63
+    "vram_baseline_mb": 441,
+    "vram_peak_mb": 506,
+    "vram_delta_mb": 65
   },
   "motion_gate": {
     "batches": 100,
-    "wall_sec": 0.189,
+    "wall_sec": 0.126,
     "detector_run_ratio_real_video": 1.0,
     "frozen_frame_reasons": [
       "warmup",
@@ -237,7 +275,7 @@
     "resumes_at_frame_index_3": true,
     "default_cap_batches_before_cv_vram_001": 12,
     "default_cap_expected": 12,
-    "vram_after_close_delta_mb": -18,
+    "vram_after_close_delta_mb": -38,
     "ok": true
   },
   "ffmpeg_nvdec": {
@@ -245,10 +283,14 @@
     "frames": 80,
     "cv2_frames": 80,
     "frame_count_equal": true,
-    "fps_incl_startup": 216.5,
+    "fps_incl_startup": 226.7,
     "kill_midstream_error_code": "CV_INGEST_002",
     "kill_midstream_frames_before_error": 3,
     "kill_midstream_sec": 0.31,
+    "nv12_source_full_range": true,
+    "nv12_read_bgr_mean_abs_diff": 0.711,
+    "nv12_raw_plus_kernel_mean_abs_diff": 0.139,
+    "nv12_colour_ok": true,
     "leftover_ffmpeg_procs": 0,
     "ok": true
   },
@@ -259,7 +301,7 @@
       "error": "AppError:CV_INGEST_001",
       "early_eos_warned": false,
       "exit_code": 0,
-      "sec": 6.11,
+      "sec": 2.94,
       "expected_frames_if_complete": 80
     },
     "truncated_faststart_half": {
@@ -268,7 +310,7 @@
       "error": null,
       "early_eos_warned": true,
       "exit_code": 0,
-      "sec": 3.01,
+      "sec": 2.99,
       "expected_frames_if_complete": 80
     },
     "corrupt_middle": {
@@ -277,7 +319,7 @@
       "error": null,
       "early_eos_warned": true,
       "exit_code": 0,
-      "sec": 3.0,
+      "sec": 3.05,
       "expected_frames_if_complete": 80
     },
     "garbage": {
@@ -286,7 +328,7 @@
       "error": "AppError:CV_INGEST_001",
       "early_eos_warned": false,
       "exit_code": 0,
-      "sec": 2.96,
+      "sec": 2.95,
       "expected_frames_if_complete": 80
     },
     "missing_file": {
@@ -295,7 +337,7 @@
       "error": "AppError:CV_INGEST_001",
       "early_eos_warned": false,
       "exit_code": 0,
-      "sec": 2.96,
+      "sec": 2.95,
       "expected_frames_if_complete": 80
     },
     "vram_after_all_failures_delta_mb": 0,
@@ -306,7 +348,7 @@
   },
   "leak": {
     "cycles": 20,
-    "baseline_mb": 399,
+    "baseline_mb": 401,
     "delta_mb_after_each_cycle_first5": [
       0,
       0,
@@ -318,32 +360,7 @@
     "ok": true
   },
   "gpu_idle_at_end": true,
-  "findings": [
-    {
-      "video": "bus.mp4",
-      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "range": "full",
-      "mean_abs_diff_vs_cv2": 5.462228412454463
-    },
-    {
-      "video": "cows.mp4",
-      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "range": "full",
-      "mean_abs_diff_vs_cv2": 6.355753913521587
-    },
-    {
-      "video": "dog.mp4",
-      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "range": "full",
-      "mean_abs_diff_vs_cv2": 6.924890249587995
-    },
-    {
-      "video": "horsejump-high.mp4",
-      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
-      "range": "full",
-      "mean_abs_diff_vs_cv2": 10.661581950949778
-    }
-  ],
+  "findings": [],
   "all_ok_except_colour": true,
-  "all_ok": false
+  "all_ok": true
 }
