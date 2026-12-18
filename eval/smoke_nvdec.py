@@ -88,6 +88,16 @@ def _cv2_decode(path: str) -> list[np.ndarray]:
     return frames
 
 
+def classify_range(pix_fmt: str, color_range: str) -> str:
+    """``full`` | ``limited`` | ``unknown`` from ffprobe ``pix_fmt`` / ``color_range`` fields."""
+    if color_range == "pc" or pix_fmt.startswith("yuvj"):
+        return "full"
+    if color_range == "tv" or pix_fmt:
+        # pix_fmt present with no range tag: ffmpeg treats plain yuv420p as limited.
+        return "limited"
+    return "unknown"
+
+
 def _ffprobe_range(path: str) -> str:
     if shutil.which("ffprobe") is None:
         return "unknown"
@@ -99,16 +109,17 @@ def _ffprobe_range(path: str) -> str:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=pix_fmt",
+            "stream=pix_fmt,color_range",
             "-of",
-            "csv=p=0",
+            "default=noprint_wrappers=1",
             path,
         ],
         capture_output=True,
         text=True,
         check=False,
-    ).stdout.strip()
-    return "full(yuvj)" if out.startswith("yuvj") else "limited"
+    ).stdout
+    fields = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    return classify_range(fields.get("pix_fmt", "").strip(), fields.get("color_range", "").strip())
 
 
 def check_correctness(
@@ -154,7 +165,14 @@ def check_correctness(
                 same_bytes.append(mean_abs_diff(bgr, host))
             n += 1
     rng = _ffprobe_range(video)
-    colour_ok = rng != "limited" or percentile_summary(diffs)["mean"] <= tol
+    colour_ok = rng == "limited" and percentile_summary(diffs)["mean"] <= tol
+    finding = None
+    if rng == "full":
+        finding = "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX"
+    elif rng == "unknown":
+        finding = "RANGE_UNKNOWN_COLOUR_NOT_VERIFIED"
+    elif not colour_ok:
+        finding = "COLOUR_DIFF_ABOVE_TOLERANCE"
     return {
         "video": Path(video).name,
         "target_wh": [w, h],
@@ -166,6 +184,7 @@ def check_correctness(
         "mean_abs_diff_vs_cv2": percentile_summary(diffs),
         "mean_abs_diff_vs_cv2_nv12_same_bytes": percentile_summary(same_bytes),
         "colour_ok": bool(colour_ok),
+        "colour_finding": finding,
         "ok": bool(n == len(ref) and shape_ok and colour_ok),
     }
 
@@ -636,13 +655,19 @@ def run_all(videos_dir: Path, batches: int) -> dict[str, Any]:
         report["failure_paths"]["ok"],
         report["leak"]["ok"],
     ]
-    report["known_issue_full_range_colour"] = {
-        "videos_with_mean_abs_diff_over_3": [
-            c["video"] for c in correctness if c["mean_abs_diff_vs_cv2"]["mean"] > 3.0
-        ],
-        "note": "nv12_to_rgb_chw applies the limited-range BT.601 matrix to every stream; "
-        "full-range (yuvj420p) sources come out with stretched contrast vs OpenCV.",
-    }
+    report["findings"] = [
+        {
+            "video": c["video"],
+            "finding": c["colour_finding"],
+            "range": c["range"],
+            "mean_abs_diff_vs_cv2": c["mean_abs_diff_vs_cv2"]["mean"],
+        }
+        for c in correctness
+        if c["colour_finding"]
+    ]
+    report["all_ok_except_colour"] = all(
+        [c["frame_count_equal"] and c["shape_ok"] for c in correctness] + checks[1:]
+    )
     report["all_ok"] = all(checks)
     return report
 

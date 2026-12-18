@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import sys
+import traceback
 import types
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -343,7 +344,7 @@ def test_decoder_open_failure_is_wrapped_as_cv_ingest_001() -> None:
     with pytest.raises(AppError) as exc_info, _source(1, decoder_cls=_OpenFails):
         pass
     assert exc_info.value.code_str == "CV_INGEST_001"
-    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert exc_info.value.__cause__ is None
 
 
 def test_decoder_open_failure_never_leaks_uri_credentials() -> None:
@@ -365,7 +366,9 @@ def test_decoder_open_failure_never_leaks_uri_credentials() -> None:
         pytest.raises(AppError) as exc_info,
     ):
         ZeroCopyNvdecMultiSource([("front", uri)], target_width=_W, target_height=_H)
-    text = str(exc_info.value) + repr(exc_info.value.details)
+    err = exc_info.value
+    text = str(err) + repr(err.details) + "".join(traceback.format_exception(err))
+    assert err.__cause__ is None
     assert exc_info.value.code_str == "CV_INGEST_001"
     assert "s3cret" not in text and "key=abc" not in text and "user" not in text
     assert "cam.example:554" in text
@@ -411,3 +414,35 @@ def test_complete_stream_does_not_log_early_eos() -> None:
         while (res := source.read_batch()) is not None and res[0]["c0"] is not None:
             pass
     assert [m for m, _ in log.events if m == "nvdec_early_eos"] == []
+
+
+def _eos_events(decoder_cls: type, **kwargs: Any) -> list[str]:
+    log = _RecordingLogger()
+    with _source(1, decoder_cls=decoder_cls, logger=log, **kwargs) as source:  # type: ignore[arg-type]
+        while (res := source.read_batch()) is not None and res[0]["c0"] is not None:
+            pass
+    return [m for m, _ in log.events if m == "nvdec_early_eos"]
+
+
+def test_early_eos_tolerates_header_overcount_of_up_to_two_frames() -> None:
+    class _Short(_Decoder):  # header says 250, delivers 248
+        def get_batch_frames(self, n: int) -> list[_Tensor]:
+            return super().get_batch_frames(n) if self.n < 248 else []
+
+    assert _eos_events(_Short) == []
+
+
+def test_early_eos_warns_when_three_frames_short() -> None:
+    class _Short(_Decoder):  # delivers 247 of 250
+        def get_batch_frames(self, n: int) -> list[_Tensor]:
+            return super().get_batch_frames(n) if self.n < 247 else []
+
+    assert len(_eos_events(_Short)) == 1
+
+
+def test_early_eos_skipped_when_header_frame_count_unknown() -> None:
+    class _NoCount(_TruncatedDecoder):
+        def get_stream_metadata(self) -> Any:
+            return types.SimpleNamespace(average_fps=30.0, num_frames=0, width=_W, height=_H)
+
+    assert _eos_events(_NoCount) == []

@@ -645,9 +645,10 @@ def test_zerocopy_init_failure_and_single_cam_reconnect_recovery() -> None:
         pytest.raises(AppError, match="CV_INGEST_001") as open_err,
     ):
         ZeroCopyNvdecMultiSource([("c0", "rtsp://cam0/bad")])
-    # The original decoder exception is chained, not masked by close() in the error path.
-    assert isinstance(open_err.value.__cause__, RuntimeError)
-    assert "nvdec open boom" in str(open_err.value.__cause__)
+    # Not chained (``from None``): the raw decoder error text can carry the URI/credentials.
+    assert open_err.value.__cause__ is None
+    assert open_err.value.__suppress_context__ is True
+    assert "nvdec open boom" in str(open_err.value)  # scrubbed reason stays in the message
 
     calls = 0
 

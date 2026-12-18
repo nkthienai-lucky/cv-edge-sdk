@@ -39,3 +39,19 @@ def test_mean_abs_diff_and_summary() -> None:
         mod.mean_abs_diff(a, b[:2])  # type: ignore[attr-defined]
     assert mod.percentile_summary([]) == {"mean": 0.0, "max": 0.0}  # type: ignore[attr-defined]
     assert mod.percentile_summary([1.0, 3.0]) == {"mean": 2.0, "max": 3.0}  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("pix_fmt", "color_range", "expected"),
+    [
+        ("yuvj420p", "pc", "full"),
+        ("yuvj420p", "", "full"),
+        ("yuv420p", "pc", "full"),
+        ("yuv420p", "tv", "limited"),
+        ("yuv420p", "", "limited"),
+        ("", "", "unknown"),
+    ],
+)
+def test_classify_range(pix_fmt: str, color_range: str, expected: str) -> None:
+    mod = _load()
+    assert mod.classify_range(pix_fmt, color_range) == expected  # type: ignore[attr-defined]

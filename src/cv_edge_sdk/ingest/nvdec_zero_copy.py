@@ -21,6 +21,9 @@ from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import StructuredLogger
 
+# Header frame counts can over-count by a frame or two (VFR, edit lists); warn only past this.
+_EARLY_EOS_TOLERANCE_FRAMES = 2
+
 # Slots allowed beyond ``ring_slots + num_cams`` by default; see ``max_ring_slots``.
 _DEFAULT_RING_HEADROOM = 8
 
@@ -187,13 +190,15 @@ class ZeroCopyNvdecMultiSource:
                     dec = self._open_decoder(uri)
                 except Exception as exc:
                     # PyNvVCException is not an AppError; surface the registry code instead.
+                    # ``from None``: the original exception text embeds the raw URI (possibly
+                    # with credentials) and would reappear in any traceback via __cause__.
                     reason = format_stderr_tail([str(exc).replace(uri, "<input>")[:300]])
                     raise AppError(
                         "CV_INGEST_001",
                         f"Failed to open NVDEC source {describe_source_uri(uri)} "
                         f"(cam {cid}): {type(exc).__name__}: {reason}",
                         details={"source_uri": describe_source_uri(uri), "cam_id": cid},
-                    ) from exc
+                    ) from None
                 md = dec.get_stream_metadata()
                 raw_fps = float(getattr(md, "average_fps", 0.0) or 0.0)
                 fps = raw_fps if 1.0 <= raw_fps <= 120.0 else 30.0
@@ -208,7 +213,7 @@ class ZeroCopyNvdecMultiSource:
                 self._dur_by_cam[cid] = dur
                 self._src_wh.append((mw, mh))
                 self._expected_frames.append(n_frames)
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -281,7 +286,7 @@ class ZeroCopyNvdecMultiSource:
             self._eos_cams.add(cam_i)
         expected = self._expected_frames[cam_i] if cam_i < len(self._expected_frames) else 0
         decoded = self._cam_frame_idx[cam_i]
-        if expected > 0 and decoded < expected:
+        if expected > 0 and decoded < expected - _EARLY_EOS_TOLERANCE_FRAMES:
             self._logger.warning(
                 "nvdec_early_eos",
                 cam_id=self._cam_ids[cam_i],
