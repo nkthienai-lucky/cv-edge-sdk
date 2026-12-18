@@ -161,8 +161,12 @@ def extract_reid_batch_gpu(
     input_hw: tuple[int, int] = (256, 192),
     max_crops: int | None = None,
     ready_event: Any | None = None,
+    full_range_by_cam: Mapping[str, bool] | None = None,
 ) -> list[tuple[str, Any, np.ndarray, np.ndarray]]:
-    """Run direct NV12 ROI crop + Laplacian sharpness + color hist + TRT Re-ID with minimal sync."""
+    """Run direct NV12 ROI crop + Laplacian sharpness + color hist + TRT Re-ID with minimal sync.
+
+    ``full_range_by_cam`` marks cameras whose NV12 is full range (JPEG range); default limited.
+    """
     active_cids = [cid for cid, survs in survivors_by_cam.items() if survs]
     if not active_cids:
         return []
@@ -187,6 +191,7 @@ def extract_reid_batch_gpu(
 
     cam_meta: list[tuple[str, Sequence[Any], int, int]] = []
     nv12_frames: list[Any] = []
+    nv12_full_flags: list[bool] = []
     nv12_roi_rows: list[list[float]] = []
     nv12_frame_idx: list[int] = []
     nv12_global_pos: list[int] = []
@@ -222,6 +227,7 @@ def extract_reid_batch_gpu(
             if int(fr.ndim) == 2:
                 nv12_i = len(nv12_frames)
                 nv12_frames.append(fr)
+                nv12_full_flags.append(bool((full_range_by_cam or {}).get(cid, False)))
                 for s in survs:
                     nv12_global_pos.append(len(nv12_global_pos) + len(rgb_global_pos))
                     nv12_roi_rows.append([float(s.ix1), float(s.iy1), float(s.ix2), float(s.iy2)])
@@ -239,8 +245,9 @@ def extract_reid_batch_gpu(
         if total_rois == 0:
             return []
 
-        from cv_edge_sdk.inference.nv12_triton import nv12_roi_crop_norm_gpu
+        from cv_edge_sdk.inference.nv12_triton import nv12_roi_crop_norm_gpu, nv12_unify_range
 
+        nv12_frames, nv12_full = nv12_unify_range(nv12_frames, nv12_full_flags)
         device = dev0
         if nv12_frames and not rgb_frames:
             crops_rgb = nv12_roi_crop_norm_gpu(
@@ -251,6 +258,7 @@ def extract_reid_batch_gpu(
                 out_w,
                 scale=1.0,
                 dtype=torch.float32,
+                full_range=nv12_full,
             )
         else:
             from torchvision.ops import roi_align
@@ -267,6 +275,7 @@ def extract_reid_batch_gpu(
                     out_w,
                     scale=1.0,
                     dtype=torch.float32,
+                    full_range=nv12_full,
                 )
                 pos_t = torch.tensor(nv12_global_pos, dtype=torch.long, device=device)
                 crops_rgb[pos_t] = nv12_crops

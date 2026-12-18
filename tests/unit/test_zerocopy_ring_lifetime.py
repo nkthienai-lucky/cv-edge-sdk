@@ -446,3 +446,64 @@ def test_early_eos_skipped_when_header_frame_count_unknown() -> None:
             return types.SimpleNamespace(average_fps=30.0, num_frames=0, width=_W, height=_H)
 
     assert _eos_events(_NoCount) == []
+
+
+def test_color_range_defaults_to_limited_for_every_camera() -> None:
+    with _source(2) as source:
+        assert source.full_range_by_cam == {"c0": False, "c1": False}
+        assert source.color_range_by_cam == {"c0": "limited", "c1": "limited"}
+
+
+def test_color_range_global_and_per_camera_mapping() -> None:
+    with _source(2, color_range="full") as source:
+        assert source.color_range_by_cam == {"c0": "full", "c1": "full"}
+    with _source(2, color_range={"c1": "full"}) as source:
+        assert source.full_range_by_cam == {"c0": False, "c1": True}
+
+
+def test_color_range_auto_uses_ffprobe_result_and_warns_when_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cv_edge_sdk.ingest import color_range as cr
+
+    answers = {"0.mp4": "full", "1.mp4": None}
+    monkeypatch.setattr(cr, "probe_color_range", lambda p, **_k: answers[p])
+    log = _RecordingLogger()
+    with _source(2, color_range="auto", logger=log) as source:  # type: ignore[arg-type]
+        assert source.color_range_by_cam == {"c0": "full", "c1": "limited"}
+    warned = [kw for msg, kw in log.events if msg == "nvdec_color_range_unknown_using_limited"]
+    assert [w["cam_id"] for w in warned] == ["c1"]
+    assert warned[0]["error_code"] == "CV_INGEST_004"
+
+
+def test_invalid_color_range_is_rejected_before_any_decoder_is_opened() -> None:
+    with pytest.raises(ValueError, match="color_range"), _source(1, color_range="pc"):
+        pass
+
+
+def test_rgb_path_ignores_color_range_with_one_warning_and_reports_limited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cv_edge_sdk.ingest import color_range as cr
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("no ffprobe on the RGB path")
+
+    monkeypatch.setattr(cr, "probe_color_range", boom)
+    log = _RecordingLogger()
+    with _source(  # type: ignore[arg-type]
+        2, use_nv12_native=False, color_range={"c0": "full", "c1": "auto"}, logger=log
+    ) as source:
+        assert source.full_range_by_cam == {"c0": False, "c1": False}
+        assert source.color_range_by_cam == {"c0": "limited", "c1": "limited"}
+    warned = [kw for msg, kw in log.events if msg == "nvdec_color_range_ignored_rgb_path"]
+    assert len(warned) == 1
+    assert warned[0]["error_code"] == "CV_INGEST_004"
+    assert warned[0]["context"]["cameras"] == ["c0=full", "c1=auto"]
+
+
+def test_rgb_path_with_default_limited_range_does_not_warn() -> None:
+    log = _RecordingLogger()
+    with _source(1, use_nv12_native=False, logger=log):  # type: ignore[arg-type]
+        pass
+    assert [m for m, _ in log.events if m == "nvdec_color_range_ignored_rgb_path"] == []

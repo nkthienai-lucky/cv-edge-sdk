@@ -34,6 +34,30 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
         import triton.language as tl
 
         @triton.jit  # type: ignore[untyped-decorator]
+        def _nv12_yuv_to_rgb(  # type: ignore[no-untyped-def]
+            y_raw,
+            u_raw,
+            v_raw,
+            FULL_RANGE: tl.constexpr,
+        ):
+            """BT.601 YUV -> clamped RGB in [0, 255]; limited (16-235) or full (0-255) range."""
+            uf = u_raw - 128.0
+            vf = v_raw - 128.0
+            if FULL_RANGE:
+                r = y_raw + 1.402 * vf
+                g = y_raw - 0.344136 * uf - 0.714136 * vf
+                b = y_raw + 1.772 * uf
+            else:
+                yf = y_raw - 16.0
+                r = 1.164383 * yf + 1.596027 * vf
+                g = 1.164383 * yf - 0.391762 * uf - 0.812968 * vf
+                b = 1.164383 * yf + 2.017232 * uf
+            r = tl.minimum(tl.maximum(r, 0.0), 255.0)
+            g = tl.minimum(tl.maximum(g, 0.0), 255.0)
+            b = tl.minimum(tl.maximum(b, 0.0), 255.0)
+            return r, g, b
+
+        @triton.jit  # type: ignore[untyped-decorator]
         def _nv12_to_rgb_chw_kernel(  # type: ignore[no-untyped-def]
             nv12_ptr,
             out_ptr,
@@ -41,6 +65,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             hw,
             scale,
             BLOCK_SIZE: tl.constexpr,
+            FULL_RANGE: tl.constexpr,
         ):
             pid = tl.program_id(0)
             offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -53,16 +78,10 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             u_u8 = tl.load(nv12_ptr + uv_offs, mask=mask, other=128).to(tl.float32)
             v_u8 = tl.load(nv12_ptr + uv_offs + 1, mask=mask, other=128).to(tl.float32)
 
-            yf = y_u8 - 16.0
-            uf = u_u8 - 128.0
-            vf = v_u8 - 128.0
-
-            r = tl.minimum(tl.maximum(1.164383 * yf + 1.596027 * vf, 0.0), 255.0) * scale
-            g = (
-                tl.minimum(tl.maximum(1.164383 * yf - 0.391762 * uf - 0.812968 * vf, 0.0), 255.0)
-                * scale
-            )
-            b = tl.minimum(tl.maximum(1.164383 * yf + 2.017232 * uf, 0.0), 255.0) * scale
+            r, g, b = _nv12_yuv_to_rgb(y_u8, u_u8, v_u8, FULL_RANGE)
+            r = r * scale
+            g = g * scale
+            b = b * scale
 
             tl.store(out_ptr + offs, r, mask=mask)
             tl.store(out_ptr + hw + offs, g, mask=mask)
@@ -77,6 +96,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             src_batch_stride,
             scale,
             BLOCK_SIZE: tl.constexpr,
+            FULL_RANGE: tl.constexpr,
         ):
             pid = tl.program_id(0)
             b_idx = tl.program_id(1)
@@ -91,23 +111,17 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             u_u8 = tl.load(base_in + uv_offs, mask=mask, other=128).to(tl.float32)
             v_u8 = tl.load(base_in + uv_offs + 1, mask=mask, other=128).to(tl.float32)
 
-            yf = y_u8 - 16.0
-            uf = u_u8 - 128.0
-            vf = v_u8 - 128.0
-
-            r = tl.minimum(tl.maximum(1.164383 * yf + 1.596027 * vf, 0.0), 255.0) * scale
-            g = (
-                tl.minimum(tl.maximum(1.164383 * yf - 0.391762 * uf - 0.812968 * vf, 0.0), 255.0)
-                * scale
-            )
-            b = tl.minimum(tl.maximum(1.164383 * yf + 2.017232 * uf, 0.0), 255.0) * scale
+            r, g, b = _nv12_yuv_to_rgb(y_u8, u_u8, v_u8, FULL_RANGE)
+            r = r * scale
+            g = g * scale
+            b = b * scale
 
             base_out = out_ptr + b_idx * (3 * hw)
             tl.store(base_out + offs, r, mask=mask)
             tl.store(base_out + hw + offs, g, mask=mask)
             tl.store(base_out + 2 * hw + offs, b, mask=mask)
 
-        @triton.jit
+        @triton.jit  # type: ignore[untyped-decorator]
         def _nv12_sample_and_store_rgb_device(  # type: ignore[no-untyped-def]
             src_base,
             src_h,
@@ -127,6 +141,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             scale,
             out_ptr,
             b_idx,
+            FULL_RANGE: tl.constexpr,
         ):
             sx = (dx.to(tl.float32) - pad_x + 0.5) * inv_sx - 0.5
             sy = (dy.to(tl.float32) - pad_y + 0.5) * inv_sy - 0.5
@@ -179,15 +194,10 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
                 (1.0 - uwx) * v10 + uwx * v11
             )
 
-            yf = y_val - 16.0
-            uf = u_val - 128.0
-            vf = v_val - 128.0
-            r = tl.minimum(tl.maximum(1.164383 * yf + 1.596027 * vf, 0.0), 255.0) * scale
-            g = (
-                tl.minimum(tl.maximum(1.164383 * yf - 0.391762 * uf - 0.812968 * vf, 0.0), 255.0)
-                * scale
-            )
-            b = tl.minimum(tl.maximum(1.164383 * yf + 2.017232 * uf, 0.0), 255.0) * scale
+            r, g, b = _nv12_yuv_to_rgb(y_val, u_val, v_val, FULL_RANGE)
+            r = r * scale
+            g = g * scale
+            b = b * scale
 
             r_out = tl.where(in_roi, r, pad_scaled)
             g_out = tl.where(in_roi, g, pad_scaled)
@@ -217,6 +227,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             scale,
             out_ptr,
             BLOCK_SIZE: tl.constexpr,
+            FULL_RANGE: tl.constexpr,
         ):
             pid = tl.program_id(0)
             b_idx = tl.program_id(1)
@@ -245,6 +256,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
                 scale,
                 out_ptr,
                 b_idx,
+                FULL_RANGE,
             )
 
         @triton.jit  # type: ignore[untyped-decorator]
@@ -265,6 +277,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             scale,
             out_ptr,
             BLOCK_SIZE: tl.constexpr,
+            FULL_RANGE: tl.constexpr,
         ):
             pid = tl.program_id(0)
             b_idx = tl.program_id(1)
@@ -294,6 +307,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
                 scale,
                 out_ptr,
                 b_idx,
+                FULL_RANGE,
             )
 
         @triton.jit  # type: ignore[untyped-decorator]
@@ -307,6 +321,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             scale,
             out_ptr,
             BLOCK_SIZE: tl.constexpr,
+            FULL_RANGE: tl.constexpr,
         ):
             pid = tl.program_id(0)
             b_idx = tl.program_id(1)
@@ -351,6 +366,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
                 scale,
                 out_ptr,
                 b_idx,
+                FULL_RANGE,
             )
 
         @triton.jit  # type: ignore[untyped-decorator]
@@ -462,6 +478,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             inv_std_b,
             out_ptr,
             BLOCK_SIZE: tl.constexpr,
+            FULL_RANGE: tl.constexpr,
         ):
             pid = tl.program_id(0)
             m_idx = tl.program_id(1)
@@ -542,20 +559,10 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
                 (1.0 - uwx) * v10 + uwx * v11
             )
 
-            yf = y_val - 16.0
-            uf = u_val - 128.0
-            vf = v_val - 128.0
-            r = (
-                tl.minimum(tl.maximum(1.164383 * yf + 1.596027 * vf, 0.0), 255.0) * scale - mean_r
-            ) * inv_std_r
-            g = (
-                tl.minimum(tl.maximum(1.164383 * yf - 0.391762 * uf - 0.812968 * vf, 0.0), 255.0)
-                * scale
-                - mean_g
-            ) * inv_std_g
-            b = (
-                tl.minimum(tl.maximum(1.164383 * yf + 2.017232 * uf, 0.0), 255.0) * scale - mean_b
-            ) * inv_std_b
+            r, g, b = _nv12_yuv_to_rgb(y_val, u_val, v_val, FULL_RANGE)
+            r = (r * scale - mean_r) * inv_std_r
+            g = (g * scale - mean_g) * inv_std_g
+            b = (b * scale - mean_b) * inv_std_b
 
             base_out = out_ptr + m_idx * (3 * dst_hw)
             tl.store(base_out + offs, r, mask=op_mask)
@@ -599,15 +606,23 @@ def _validate_nv12_dims(tensor: Any) -> tuple[int, int]:
     return h, w
 
 
-def _nv12_to_rgb_torch(nv12_u8: Any, *, scale: float, out: Any, torch_mod: Any) -> None:
+def _nv12_to_rgb_torch(
+    nv12_u8: Any, *, scale: float, out: Any, torch_mod: Any, full_range: bool = False
+) -> None:
     """Pure-PyTorch NV12 -> CHW RGB fallback writing into preallocated ``out`` ``(3, H, W)``."""
     w = int(nv12_u8.shape[1])
     h = (int(nv12_u8.shape[0]) * 2) // 3
-    y = nv12_u8[:h, :].to(dtype=torch_mod.float32) - 16.0
+    y = nv12_u8[:h, :].to(dtype=torch_mod.float32)
     uv = nv12_u8[h:, :].reshape(h // 2, w // 2, 2).to(dtype=torch_mod.float32)
     u = uv[:, :, 0].repeat_interleave(2, dim=0).repeat_interleave(2, dim=1) - 128.0
     v = uv[:, :, 1].repeat_interleave(2, dim=0).repeat_interleave(2, dim=1) - 128.0
     s = float(scale)
+    if full_range:
+        out[0].copy_((y + 1.402 * v).clamp_(0.0, 255.0).mul_(s))
+        out[1].copy_((y - 0.344136 * u - 0.714136 * v).clamp_(0.0, 255.0).mul_(s))
+        out[2].copy_((y + 1.772 * u).clamp_(0.0, 255.0).mul_(s))
+        return
+    y = y - 16.0
     out[0].copy_((1.164383 * y + 1.596027 * v).clamp_(0.0, 255.0).mul_(s))
     out[1].copy_((1.164383 * y - 0.391762 * u - 0.812968 * v).clamp_(0.0, 255.0).mul_(s))
     out[2].copy_((1.164383 * y + 2.017232 * u).clamp_(0.0, 255.0).mul_(s))
@@ -619,15 +634,18 @@ def nv12_to_rgb_chw(
     out: Any | None = None,
     scale: float = 1.0,
     dtype: Any | None = None,
+    full_range: bool = False,
 ) -> Any:
     """Convert contiguous ``(H*3//2, W)`` uint8 NV12 tensor into ``(3, H, W)`` RGB.
 
-    Always applies the limited-range (studio swing, 16-235) BT.601 matrix, as do all NV12->RGB
-    kernels in this module, including the letterbox and ROI-crop model-input paths. NVDEC
-    returns raw samples without range metadata, so full-range sources (``yuvj420p`` / JPEG
-    range) come out with stretched contrast (measured mean |diff| 5-11 vs OpenCV on four
-    full-range demo clips, 0.47 on the same clip re-encoded limited-range; see
-    ``eval/smoke_nvdec.py``).
+    BT.601, limited range (studio swing, 16-235) by default. Pass ``full_range=True`` for
+    full-range sources (``yuvj420p`` / ``color_range=pc``): NVDEC returns raw samples without
+    range metadata, so decoding full-range content with the limited-range matrix stretches
+    contrast (measured mean |diff| 5-11 vs OpenCV on four full-range demo clips, 0.47 once
+    ``full_range=True``; see ``eval/smoke_nvdec.py``). Every NV12->RGB entry point in this
+    module (``nv12_batch_to_rgb_scaled``, ``nv12_batch_letterbox_chw``,
+    ``nv12_roi_crop_norm_gpu``) takes the same ``full_range`` flag; use
+    ``ZeroCopyNvdecMultiSource.full_range_by_cam`` to know which cameras need it.
     """
     h, w = _validate_nv12_dims(nv12_u8)
     import torch
@@ -645,11 +663,60 @@ def nv12_to_rgb_chw(
         hw = h * w
         block = 1024
         grid = (triton.cdiv(hw, block),)
-        kernel[grid](src, out, w, hw, float(scale), BLOCK_SIZE=block)
+        kernel[grid](src, out, w, hw, float(scale), BLOCK_SIZE=block, FULL_RANGE=bool(full_range))
         return out
 
-    _nv12_to_rgb_torch(src, scale=scale, out=out, torch_mod=torch)
+    _nv12_to_rgb_torch(src, scale=scale, out=out, torch_mod=torch, full_range=full_range)
     return out
+
+
+def nv12_full_to_limited(nv12_u8: Any) -> Any:
+    """Return a limited-range copy of a full-range ``(H*3//2, W)`` NV12 tensor.
+
+    Y -> 16 + Y*219/255, U/V -> 128 + (U/V-128)*224/255. Used to put frames of mixed range in
+    one batch on a common footing; the result is quantised to 8 bit, so prefer the
+    ``full_range`` kernel flag when every frame in a batch has the same range.
+    """
+    import torch
+
+    h, _ = _validate_nv12_dims(nv12_u8)
+    src = nv12_u8.to(dtype=torch.float32)
+    out = torch.empty_like(nv12_u8)
+    out[:h] = (src[:h] * (219.0 / 255.0) + 16.5).clamp_(0.0, 255.0).to(dtype=nv12_u8.dtype)
+    out[h:] = (
+        ((src[h:] - 128.0) * (224.0 / 255.0) + 128.5).clamp_(0.0, 255.0).to(dtype=nv12_u8.dtype)
+    )
+    return out
+
+
+def normalize_full_range_flags(full_range_flags: Any, n: int) -> list[bool]:
+    """Expand ``bool`` / ``np.bool_`` / per-frame sequence of flags into ``n`` plain bools."""
+    import numpy as np
+
+    if isinstance(full_range_flags, bool | np.bool_):
+        return [bool(full_range_flags)] * n
+    flags = [bool(f) for f in full_range_flags]
+    if len(flags) != n:
+        raise ValueError(f"expected {n} full_range flags, got {len(flags)}")
+    return flags
+
+
+def nv12_unify_range(frames: Any, full_range_flags: Any) -> tuple[list[Any], bool]:
+    """Return ``(frames, full_range)`` so one kernel flag is valid for every frame.
+
+    ``full_range_flags`` is a bool (same for all frames) or one bool per frame. When the flags
+    are mixed, full-range frames are converted to limited-range copies (``nv12_full_to_limited``)
+    and the returned flag is False.
+    """
+    frames_l = list(frames)
+    flags = normalize_full_range_flags(full_range_flags, len(frames_l))
+    if all(flags):
+        return frames_l, bool(frames_l)
+    if not any(flags):
+        return frames_l, False
+    return [nv12_full_to_limited(f) if fl else f for f, fl in zip(frames_l, flags, strict=True)], (
+        False
+    )
 
 
 def nv12_batch_to_rgb_scaled(
@@ -657,6 +724,7 @@ def nv12_batch_to_rgb_scaled(
     out_batch: Any,
     *,
     scale: float = 1.0 / 255.0,
+    full_range: bool = False,
 ) -> Any:
     """Write N NV12 ``(H*3//2, W)`` frames directly into preallocated ``(N, 3, H, W)`` buffer."""
     frames_any: Any = nv12_frames
@@ -678,7 +746,16 @@ def nv12_batch_to_rgb_scaled(
         block = 1024
         triton = tk[-1]
         grid = (triton.cdiv(hw, block), n)
-        tk[1][grid](src, out_batch, w, hw, src_batch_stride, float(scale), BLOCK_SIZE=block)
+        tk[1][grid](
+            src,
+            out_batch,
+            w,
+            hw,
+            src_batch_stride,
+            float(scale),
+            BLOCK_SIZE=block,
+            FULL_RANGE=bool(full_range),
+        )
         return out_batch
 
     if tk is not None and getattr(out_batch, "is_cuda", False):
@@ -720,11 +797,14 @@ def nv12_batch_to_rgb_scaled(
                     float(scale),
                     out_batch,
                     BLOCK_SIZE=block,
+                    FULL_RANGE=bool(full_range),
                 )
                 return out_batch
 
     for b_idx, fr in enumerate(frames_any):
-        nv12_to_rgb_chw(fr, out=out_batch[b_idx], scale=scale, dtype=out_batch.dtype)
+        nv12_to_rgb_chw(
+            fr, out=out_batch[b_idx], scale=scale, dtype=out_batch.dtype, full_range=full_range
+        )
     return out_batch
 
 
@@ -737,8 +817,12 @@ def nv12_batch_letterbox_chw(
     pad_value: float = 114.0,
     scale: float = 1.0 / 255.0,
     dtype: Any | None = None,
+    full_range: bool = False,
 ) -> Any:
-    """Fused 1-pass batched NV12 resize + letterbox + BT.601 YUV->RGB + normalize into ``out``."""
+    """Fused 1-pass batched NV12 resize + letterbox + BT.601 YUV->RGB + normalize into ``out``.
+
+    ``full_range=True`` decodes full-range (JPEG-range) sources; default is limited range.
+    """
     import torch
 
     batch_any: Any = nv12_batch
@@ -824,6 +908,7 @@ def nv12_batch_letterbox_chw(
                     float(scale),
                     out,
                     BLOCK_SIZE=block,
+                    FULL_RANGE=bool(full_range),
                 )
             else:
                 ptrs_t = torch.tensor(
@@ -848,6 +933,7 @@ def nv12_batch_letterbox_chw(
                     float(scale),
                     out,
                     BLOCK_SIZE=block,
+                    FULL_RANGE=bool(full_range),
                 )
             return out
 
@@ -879,6 +965,7 @@ def nv12_batch_letterbox_chw(
             float(scale),
             out,
             BLOCK_SIZE=block,
+            FULL_RANGE=bool(full_range),
         )
         return out
 
@@ -890,7 +977,7 @@ def nv12_batch_letterbox_chw(
         fr = nv12_batch[b_idx]
         src_h, src_w = hw_list[b_idx]
         rgb = torch.empty((3, src_h, src_w), dtype=torch.float32, device=out.device)
-        _nv12_to_rgb_torch(fr, scale=scale, out=rgb, torch_mod=torch)
+        _nv12_to_rgb_torch(fr, scale=scale, out=rgb, torch_mod=torch, full_range=full_range)
         lb_scale = min(target_h / src_h, target_w / src_w)
         nw = max(1, round(src_w * lb_scale))
         nh = max(1, round(src_h * lb_scale))
@@ -985,8 +1072,12 @@ def nv12_roi_crop_norm_gpu(
     mean: tuple[float, float, float] = (0.0, 0.0, 0.0),
     std: tuple[float, float, float] = (1.0, 1.0, 1.0),
     dtype: Any | None = None,
+    full_range: bool = False,
 ) -> Any:
-    """Extract and normalize ``M`` CHW RGB crops from raw NV12 frames without full RGB decode."""
+    """Extract and normalize ``M`` CHW RGB crops from raw NV12 frames without full RGB decode.
+
+    ``full_range=True`` decodes full-range (JPEG-range) sources; default is limited range.
+    """
     import torch
 
     target_h = int(dst_h)
@@ -1091,6 +1182,7 @@ def nv12_roi_crop_norm_gpu(
             inv_std[2],
             out,
             BLOCK_SIZE=block,
+            FULL_RANGE=bool(full_range),
         )
         return out
 
@@ -1110,7 +1202,11 @@ def nv12_roi_crop_norm_gpu(
         if rgb is None:
             rgb = torch.empty((3, src_h, src_w), dtype=torch.float32, device=out.device)
             _nv12_to_rgb_torch(
-                frames_list[src_i].to(device=out.device), scale=1.0, out=rgb, torch_mod=torch
+                frames_list[src_i].to(device=out.device),
+                scale=1.0,
+                out=rgb,
+                torch_mod=torch,
+                full_range=full_range,
             )
             rgb_cache[src_i] = rgb
         x1 = max(0, min(src_w - 1, int(round(min(rx1, rx2)))))

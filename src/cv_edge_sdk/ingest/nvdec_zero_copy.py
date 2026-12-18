@@ -17,6 +17,11 @@ from typing import Any
 
 from cv_edge_sdk.inference.nv12_triton import nv12_resize_gpu, nv12_to_rgb_chw
 from cv_edge_sdk.ingest._pipe_utils import describe_source_uri, format_stderr_tail
+from cv_edge_sdk.ingest.color_range import (
+    ColorRangeSpec,
+    normalize_color_range_spec,
+    resolve_full_range,
+)
 from cv_edge_sdk.ingest.opencv_source import is_live_stream_uri
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import StructuredLogger
@@ -77,6 +82,22 @@ class ZeroCopyNvdecMultiSource:
     - before dropping a frame that was read asynchronously on the GPU, finish or
       synchronize that work.
 
+    Colour range
+    ------------
+    NVDEC returns raw NV12 with no range metadata. ``color_range`` (``"limited"`` default,
+    ``"full"``, ``"auto"``, or a ``{cam_id: setting}`` mapping, missing cameras ``"limited"``)
+    decides which cameras are full range; ``"auto"`` probes local files with ``ffprobe``
+    (``color_range=pc`` or ``yuvj*``) and uses limited with a ``CV_INGEST_004`` warning when
+    unknown. ``color_range`` only applies to the NV12-native path (``use_nv12_native=True`` with
+    Triton available): with ``use_nv12_native=False`` NVDEC returns RGB, honours only the
+    stream's own range tag (an untagged full-range stream is expanded as limited range), logs
+    ``nvdec_color_range_ignored_rgb_path`` (``CV_INGEST_004``) once if a camera asked for
+    anything but ``"limited"``, and ``full_range_by_cam`` reports False.
+
+    On the NV12 path the result is exposed as ``full_range_by_cam`` / ``color_range_by_cam``;
+    pass ``full_range=...`` to the ``nv12_triton`` kernels (and the TensorRT / Re-ID entry
+    points) for those cameras. Slot data itself stays raw NV12.
+
     Growth limit
     ------------
     ``max_ring_slots`` caps the ring. When every slot is pinned and the cap is reached,
@@ -109,6 +130,7 @@ class ZeroCopyNvdecMultiSource:
         rtsp_reconnect_backoff_sec: float = 0.5,
         max_rtsp_backoff_sec: float = 10.0,
         use_nv12_native: bool = True,
+        color_range: ColorRangeSpec = "limited",
         logger: StructuredLogger | None = None,
     ) -> None:
         if not streams:
@@ -117,6 +139,7 @@ class ZeroCopyNvdecMultiSource:
         self._cam_ids = [str(cid) for cid, _ in streams]
         self._uris = [str(uri) for _, uri in streams]
         self._is_live = [is_live_stream_uri(uri) for uri in self._uris]
+        range_settings = normalize_color_range_spec(color_range, self._cam_ids)
         self._use_nv12_native = (
             bool(use_nv12_native) and importlib.util.find_spec("triton") is not None
         )
@@ -170,6 +193,7 @@ class ZeroCopyNvdecMultiSource:
         self._dur_by_cam: dict[str, float] = {}
         self._src_wh: list[tuple[int, int]] = []
         self._expected_frames: list[int] = []
+        self._full_range: list[bool] = []
         self._reconnect_lock = threading.Lock()
         self._reconnect_threads: dict[int, threading.Thread] = {}
         self._pending_decoders: dict[int, Any] = {}
@@ -185,7 +209,7 @@ class ZeroCopyNvdecMultiSource:
         self._slot_idx = 0
         self._last_slot_idx: int | None = None
         try:
-            for cid, uri in zip(self._cam_ids, self._uris, strict=True):
+            for cam_idx, (cid, uri) in enumerate(zip(self._cam_ids, self._uris, strict=True)):
                 try:
                     dec = self._open_decoder(uri)
                 except Exception as exc:
@@ -199,6 +223,16 @@ class ZeroCopyNvdecMultiSource:
                         f"(cam {cid}): {type(exc).__name__}: {reason}",
                         details={"source_uri": describe_source_uri(uri), "cam_id": cid},
                     ) from None
+                # On the RGB path (use_nv12_native=False) NVDEC converts to RGB itself, so there
+                # is no NV12 for ``full_range`` to apply to: never probe, always report False.
+                self._full_range.append(
+                    resolve_full_range(
+                        range_settings[cam_idx] if self._use_nv12_native else "limited",
+                        uri,
+                        cam_id=cid,
+                        logger=self._logger,
+                    )
+                )
                 md = dec.get_stream_metadata()
                 raw_fps = float(getattr(md, "average_fps", 0.0) or 0.0)
                 fps = raw_fps if 1.0 <= raw_fps <= 120.0 else 30.0
@@ -216,6 +250,23 @@ class ZeroCopyNvdecMultiSource:
         except BaseException:
             self.close()
             raise
+
+        ignored = [
+            f"{cid}={st}"
+            for cid, st in zip(self._cam_ids, range_settings, strict=True)
+            if st != "limited"
+        ]
+        if ignored and not self._use_nv12_native:
+            self._logger.warning(
+                "nvdec_color_range_ignored_rgb_path",
+                error_code="CV_INGEST_004",
+                context={
+                    "cameras": ignored,
+                    "reason": "use_nv12_native=False (or triton missing): NVDEC outputs RGB and "
+                    "honours only the stream's own range tag; an untagged full-range stream is "
+                    "expanded as limited range. Use the NV12-native path for color_range.",
+                },
+            )
 
         n_cams = len(self._cam_ids)
         self._cam_frame_idx: list[int] = [0] * n_cams
@@ -381,6 +432,16 @@ class ZeroCopyNvdecMultiSource:
         return {cid: (self._width, self._height) for cid in self._cam_ids}
 
     @property
+    def full_range_by_cam(self) -> dict[str, bool]:
+        """Per camera: True if its NV12 must be converted with ``full_range=True``."""
+        return dict(zip(self._cam_ids, self._full_range, strict=False))
+
+    @property
+    def color_range_by_cam(self) -> dict[str, str]:
+        """Resolved range per camera: ``"full"`` or ``"limited"``."""
+        return {c: ("full" if f else "limited") for c, f in self.full_range_by_cam.items()}
+
+    @property
     def fps_by_cam(self) -> dict[str, float]:
         return dict(self._fps_by_cam)
 
@@ -423,7 +484,12 @@ class ZeroCopyNvdecMultiSource:
                 import torch.nn.functional as torch_f
 
                 f_mod = torch_f
-            rgb_f = nv12_to_rgb_chw(raw_t, scale=1.0, dtype=torch.float32)
+            rgb_f = nv12_to_rgb_chw(
+                raw_t,
+                scale=1.0,
+                dtype=torch.float32,
+                full_range=self._full_range[cam_i] if cam_i < len(self._full_range) else False,
+            )
             return (
                 f_mod.interpolate(
                     rgb_f.unsqueeze(0),
