@@ -11,7 +11,9 @@ from __future__ import annotations
 import shutil
 import subprocess
 from collections.abc import Mapping
-from typing import Literal
+from typing import Any, Literal
+
+import numpy as np
 
 from cv_edge_sdk.ingest._pipe_utils import describe_source_uri
 from cv_edge_sdk.observability.logging import StructuredLogger
@@ -92,7 +94,7 @@ def resolve_full_range(
     uri: str,
     *,
     cam_id: str,
-    logger: StructuredLogger,
+    logger: StructuredLogger | None,
 ) -> bool:
     """Return True when ``cam_id`` must be decoded as full range.
 
@@ -115,11 +117,26 @@ def resolve_full_range(
         )
         reason = "ffprobe unavailable or range unknown"
     if found is None:
-        logger.warning(
-            "nvdec_color_range_unknown_using_limited",
-            cam_id=cam_id,
-            error_code="CV_INGEST_004",
-            context={"source": safe_uri, "reason": reason},
-        )
+        if logger is not None:
+            logger.warning(
+                "nvdec_color_range_unknown_using_limited",
+                cam_id=cam_id,
+                error_code="CV_INGEST_004",
+                context={"source": safe_uri, "reason": reason},
+            )
         return False
     return found == "full"
+
+
+def nv12_full_to_limited_np(nv12: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
+    """Return a limited-range copy of a full-range ``(H*3//2, W)`` uint8 NV12 array.
+
+    Y -> 16 + Y*219/255 and U/V -> 128 + (U/V-128)*224/255, so limited-range-only consumers
+    (``cv2.COLOR_YUV2BGR_NV12``) render full-range sources correctly.
+    """
+    h = (int(nv12.shape[0]) * 2) // 3
+    f = nv12.astype(np.float32)
+    out = np.empty_like(nv12)
+    out[:h] = np.clip(f[:h] * (219.0 / 255.0) + 16.5, 0, 255).astype(np.uint8)
+    out[h:] = np.clip((f[h:] - 128.0) * (224.0 / 255.0) + 128.5, 0, 255).astype(np.uint8)
+    return out

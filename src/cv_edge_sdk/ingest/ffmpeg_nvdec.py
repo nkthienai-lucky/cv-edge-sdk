@@ -21,6 +21,12 @@ from cv_edge_sdk.ingest._pipe_utils import (
     drain_stderr,
     format_stderr_tail,
 )
+from cv_edge_sdk.ingest.color_range import (
+    ColorRangeSetting,
+    normalize_color_range_spec,
+    nv12_full_to_limited_np,
+    resolve_full_range,
+)
 from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource, is_live_stream_uri
 from cv_edge_sdk.ingest.protocol import VideoFrame, probe_video_stream
 from cv_edge_sdk.observability.errors import AppError, ErrorRegistry
@@ -41,6 +47,7 @@ class FFmpegNvdecSource:
         allow_cpu_fallback: bool = True,
         cuda_scale: bool = False,
         output_pix_fmt: Literal["bgr24", "nv12"] = "bgr24",
+        color_range: ColorRangeSetting = "limited",
         max_reconnects: int = 3,
         base_backoff_sec: float = 0.2,
         max_backoff_sec: float = 5.0,
@@ -57,6 +64,10 @@ class FFmpegNvdecSource:
         self._allow_cpu_fallback = allow_cpu_fallback
         self._cuda_scale = bool(cuda_scale)
         self._output_pix_fmt: Literal["bgr24", "nv12"] = output_pix_fmt
+        self._color_range_setting: ColorRangeSetting = normalize_color_range_spec(
+            color_range, ["-"]
+        )[0]
+        self._nv12_full_range = False
         self._is_live = is_live_stream_uri(self._raw_uri)
         self._max_reconnects = max(0, int(max_reconnects))
         self._base_backoff_sec = max(0.0, float(base_backoff_sec))
@@ -95,6 +106,17 @@ class FFmpegNvdecSource:
     @property
     def active_kind(self) -> str:
         return self._active_kind
+
+    @property
+    def full_range(self) -> bool:
+        """True if the raw NV12 from ``read_nv12_bytes`` is full range (needs ``full_range=True``).
+
+        Only meaningful for ``output_pix_fmt="nv12"`` decoded by FFmpeg NVDEC: FFmpeg passes a
+        ``yuvj420p`` source through as full-range NV12. ``bgr24`` output and the OpenCV
+        fallback are already converted/limited, so this is False there. ``read()`` frames are
+        always correct BGR either way.
+        """
+        return bool(self._nv12_full_range and self._active_kind == "ffmpeg_nvdec")
 
     @property
     def stderr_tail(self) -> list[str]:
@@ -226,12 +248,16 @@ class FFmpegNvdecSource:
         self._frame_idx += 1
         return idx, nv12
 
+    def _limited_nv12(self, nv12: np.ndarray) -> np.ndarray:
+        """OpenCV's NV12 conversion is limited-range only; remap full-range NV12 first."""
+        return nv12_full_to_limited_np(nv12) if self._nv12_full_range else nv12
+
     def _frame_from_read_buf(self) -> VideoFrame:
         """Convert the current ``_read_buf`` contents into a VideoFrame."""
         if self._output_pix_fmt == "nv12":
             total_h = (self._height * 3) // 2
             nv12 = np.frombuffer(self._read_buf, dtype=np.uint8).reshape((total_h, self._width))
-            arr = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+            arr = cv2.cvtColor(self._limited_nv12(nv12), cv2.COLOR_YUV2BGR_NV12)
         else:
             arr = (
                 np.frombuffer(self._read_buf, dtype=np.uint8)
@@ -339,6 +365,12 @@ class FFmpegNvdecSource:
             out_w = max(2, out_w & ~1)
             out_h = max(2, out_h & ~1)
 
+        self._nv12_full_range = self._output_pix_fmt == "nv12" and resolve_full_range(
+            self._color_range_setting,
+            self._raw_uri,
+            cam_id=self._cam_id or "-",
+            logger=self._logger,
+        )
         self._width = out_w
         self._height = out_h
         self._fps = fps
@@ -411,7 +443,7 @@ class FFmpegNvdecSource:
         if self._first_nv12 is not None:
             nv12 = self._first_nv12
             self._first_nv12 = None
-            arr = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+            arr = cv2.cvtColor(self._limited_nv12(nv12), cv2.COLOR_YUV2BGR_NV12)
             idx = self._frame_idx
             self._frame_idx += 1
             ts_ms = int(round((idx / self._fps) * 1000.0))

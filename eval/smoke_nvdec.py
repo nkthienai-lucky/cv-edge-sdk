@@ -384,6 +384,38 @@ def check_ring_limit(video: str) -> dict[str, Any]:
     return out
 
 
+def _ffmpeg_nv12_colour(video: str) -> dict[str, Any]:
+    """FFmpeg NVDEC ``output_pix_fmt="nv12"``: BGR frames and raw NV12 + kernel match OpenCV."""
+    import torch
+
+    from cv_edge_sdk.inference.nv12_triton import nv12_to_rgb_chw
+    from cv_edge_sdk.ingest import FFmpegNvdecSource
+
+    ref = _cv2_decode(video)[0]
+    with FFmpegNvdecSource(
+        video, output_pix_fmt="nv12", color_range="auto", allow_cpu_fallback=False
+    ) as src:
+        bgr = src.read()
+        full = src.full_range
+    with FFmpegNvdecSource(
+        video, output_pix_fmt="nv12", color_range="auto", allow_cpu_fallback=False
+    ) as src2:
+        got = src2.read_nv12_bytes()
+        assert got is not None
+        nv12 = torch.from_numpy(got[1]).cuda()
+        rgb = nv12_to_rgb_chw(nv12, scale=1.0, dtype=torch.uint8, full_range=src2.full_range)
+        raw_bgr = rgb.permute(1, 2, 0).flip(-1).cpu().numpy()
+    assert bgr is not None
+    d_read = mean_abs_diff(bgr.frame_bgr, ref)
+    d_raw = mean_abs_diff(raw_bgr, ref)
+    return {
+        "nv12_source_full_range": bool(full),
+        "nv12_read_bgr_mean_abs_diff": round(d_read, 3),
+        "nv12_raw_plus_kernel_mean_abs_diff": round(d_raw, 3),
+        "nv12_colour_ok": bool(d_read <= COLOUR_TOL_LIMITED and d_raw <= COLOUR_TOL_LIMITED),
+    }
+
+
 def check_ffmpeg_nvdec(video: str) -> dict[str, Any]:
     """``FFmpegNvdecSource`` frame count vs OpenCV, throughput, and the mid-stream-kill path."""
     import signal
@@ -424,6 +456,7 @@ def check_ffmpeg_nvdec(video: str) -> dict[str, Any]:
             code = exc.code_str
     finally:
         src2.close()
+    out.update(_ffmpeg_nv12_colour(video))
     out["kill_midstream_error_code"] = code
     out["kill_midstream_frames_before_error"] = got
     out["kill_midstream_sec"] = round(time.perf_counter() - t0, 2)
@@ -434,6 +467,7 @@ def check_ffmpeg_nvdec(video: str) -> dict[str, Any]:
     out["ok"] = bool(
         kind == "ffmpeg_nvdec"
         and n == ref_n
+        and out["nv12_colour_ok"]
         and code is not None
         and "CV_INGEST_002" in str(code)
         and not leftovers

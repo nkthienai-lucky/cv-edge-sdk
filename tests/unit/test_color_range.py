@@ -127,3 +127,27 @@ def test_probe_color_range_missing_binary_or_failure_is_none(
 
     monkeypatch.setattr(cr.subprocess, "run", boom)
     assert cr.probe_color_range("x.mp4") is None
+
+
+def test_nv12_full_to_limited_np_maps_extremes_and_keeps_neutral_chroma() -> None:
+    import numpy as np
+
+    h, w = 4, 4
+    nv12 = np.zeros((h * 3 // 2, w), dtype=np.uint8)
+    nv12[:h] = np.array([0, 255, 128, 64])[None, :].repeat(h, axis=0)
+    nv12[h:] = 128
+    out = cr.nv12_full_to_limited_np(nv12)
+    assert out[0].tolist() == [16, 235, 126, 71]
+    assert (out[h:] == 128).all()
+    nv12[h:, 0::2] = 0
+    nv12[h:, 1::2] = 255
+    out = cr.nv12_full_to_limited_np(nv12)
+    assert out[h, 0] == 16 and out[h, 1] == 240
+
+
+def test_ffmpeg_nvdec_source_range_defaults_and_validation() -> None:
+    from cv_edge_sdk.ingest import FFmpegNvdecSource
+
+    assert FFmpegNvdecSource("a.mp4").full_range is False
+    with pytest.raises(ValueError, match="color_range"):
+        FFmpegNvdecSource("a.mp4", color_range="pc")  # type: ignore[arg-type]
