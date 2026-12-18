@@ -1,5 +1,5 @@
 {
-  "git_sha": "96b622c",
+  "git_sha": "547cd27",
   "git_dirty": false,
   "cv_edge_sdk": "0.6.2",
   "gpu_idle_at_start": true,
@@ -18,10 +18,10 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 0.818,
-    "batches_per_sec": 1222.4,
-    "decode_fps_total": 1222.4,
-    "decode_fps_per_stream": 1222.4,
+    "wall_sec": 0.827,
+    "batches_per_sec": 1209.5,
+    "decode_fps_total": 1209.5,
+    "decode_fps_per_stream": 1209.5,
     "none_frames": 0,
     "vram_baseline_mb": 421,
     "vram_peak_mb": 486,
@@ -34,10 +34,10 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 1.62,
-    "batches_per_sec": 617.4,
-    "decode_fps_total": 2469.7,
-    "decode_fps_per_stream": 617.4,
+    "wall_sec": 1.625,
+    "batches_per_sec": 615.3,
+    "decode_fps_total": 2461.4,
+    "decode_fps_per_stream": 615.3,
     "none_frames": 0,
     "vram_baseline_mb": 421,
     "vram_peak_mb": 715,
@@ -50,7 +50,7 @@
         854,
         480
       ],
-      "range": "full(yuvj)",
+      "range": "full",
       "cv2_frames": 80,
       "nvdec_frames": 80,
       "frame_count_equal": true,
@@ -63,8 +63,9 @@
         "mean": 0.48874627976190477,
         "max": 0.5223108574030705
       },
-      "colour_ok": true,
-      "ok": true
+      "colour_ok": false,
+      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "ok": false
     },
     {
       "video": "cows.mp4",
@@ -72,7 +73,7 @@
         854,
         480
       ],
-      "range": "full(yuvj)",
+      "range": "full",
       "cv2_frames": 104,
       "nvdec_frames": 104,
       "frame_count_equal": true,
@@ -85,8 +86,9 @@
         "mean": 0.4457496006100002,
         "max": 0.44723116705698673
       },
-      "colour_ok": true,
-      "ok": true
+      "colour_ok": false,
+      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "ok": false
     },
     {
       "video": "dog.mp4",
@@ -94,7 +96,7 @@
         854,
         480
       ],
-      "range": "full(yuvj)",
+      "range": "full",
       "cv2_frames": 60,
       "nvdec_frames": 60,
       "frame_count_equal": true,
@@ -107,8 +109,9 @@
         "mean": 0.4418427714892879,
         "max": 0.4475735102784283
       },
-      "colour_ok": true,
-      "ok": true
+      "colour_ok": false,
+      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "ok": false
     },
     {
       "video": "horsejump-high.mp4",
@@ -116,7 +119,7 @@
         854,
         480
       ],
-      "range": "full(yuvj)",
+      "range": "full",
       "cv2_frames": 50,
       "nvdec_frames": 50,
       "frame_count_equal": true,
@@ -129,8 +132,9 @@
         "mean": 0.43499352719229767,
         "max": 0.4386872235232891
       },
-      "colour_ok": true,
-      "ok": true
+      "colour_ok": false,
+      "colour_finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "ok": false
     },
     {
       "video": "bus.mp4 (transcoded to limited range)",
@@ -152,6 +156,7 @@
         "max": 0.459827120739006
       },
       "colour_ok": true,
+      "colour_finding": null,
       "ok": true
     },
     {
@@ -166,14 +171,15 @@
       "frame_count_equal": true,
       "shape_ok": true,
       "mean_abs_diff_vs_cv2": {
-        "mean": 1.7228814540765225,
-        "max": 3.749563468215812
+        "mean": 2.192750974475828,
+        "max": 4.9460737179487175
       },
       "mean_abs_diff_vs_cv2_nv12_same_bytes": {
-        "mean": 1.094202411358173,
-        "max": 3.2081780849358976
+        "mean": 1.578124040130876,
+        "max": 4.46100343883547
       },
       "colour_ok": true,
+      "colour_finding": null,
       "ok": true
     }
   ],
@@ -184,10 +190,10 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 0.694,
-    "batches_per_sec": 1441.7,
-    "decode_fps_total": 1441.7,
-    "decode_fps_per_stream": 1441.7,
+    "wall_sec": 0.67,
+    "batches_per_sec": 1493.2,
+    "decode_fps_total": 1493.2,
+    "decode_fps_per_stream": 1493.2,
     "none_frames": 0,
     "vram_baseline_mb": 421,
     "vram_peak_mb": 436,
@@ -200,18 +206,18 @@
       480
     ],
     "batches": 1000,
-    "wall_sec": 1.434,
-    "batches_per_sec": 697.6,
-    "decode_fps_total": 2790.3,
-    "decode_fps_per_stream": 697.6,
+    "wall_sec": 1.372,
+    "batches_per_sec": 728.9,
+    "decode_fps_total": 2915.4,
+    "decode_fps_per_stream": 728.9,
     "none_frames": 0,
     "vram_baseline_mb": 421,
-    "vram_peak_mb": 486,
-    "vram_delta_mb": 65
+    "vram_peak_mb": 484,
+    "vram_delta_mb": 63
   },
   "motion_gate": {
     "batches": 100,
-    "wall_sec": 0.12,
+    "wall_sec": 0.189,
     "detector_run_ratio_real_video": 1.0,
     "frozen_frame_reasons": [
       "warmup",
@@ -239,10 +245,10 @@
     "frames": 80,
     "cv2_frames": 80,
     "frame_count_equal": true,
-    "fps_incl_startup": 205.8,
+    "fps_incl_startup": 216.5,
     "kill_midstream_error_code": "CV_INGEST_002",
     "kill_midstream_frames_before_error": 3,
-    "kill_midstream_sec": 0.33,
+    "kill_midstream_sec": 0.31,
     "leftover_ffmpeg_procs": 0,
     "ok": true
   },
@@ -253,7 +259,7 @@
       "error": "AppError:CV_INGEST_001",
       "early_eos_warned": false,
       "exit_code": 0,
-      "sec": 2.95,
+      "sec": 6.11,
       "expected_frames_if_complete": 80
     },
     "truncated_faststart_half": {
@@ -262,7 +268,7 @@
       "error": null,
       "early_eos_warned": true,
       "exit_code": 0,
-      "sec": 2.98,
+      "sec": 3.01,
       "expected_frames_if_complete": 80
     },
     "corrupt_middle": {
@@ -271,7 +277,7 @@
       "error": null,
       "early_eos_warned": true,
       "exit_code": 0,
-      "sec": 2.98,
+      "sec": 3.0,
       "expected_frames_if_complete": 80
     },
     "garbage": {
@@ -280,7 +286,7 @@
       "error": "AppError:CV_INGEST_001",
       "early_eos_warned": false,
       "exit_code": 0,
-      "sec": 2.91,
+      "sec": 2.96,
       "expected_frames_if_complete": 80
     },
     "missing_file": {
@@ -289,7 +295,7 @@
       "error": "AppError:CV_INGEST_001",
       "early_eos_warned": false,
       "exit_code": 0,
-      "sec": 2.92,
+      "sec": 2.96,
       "expected_frames_if_complete": 80
     },
     "vram_after_all_failures_delta_mb": 0,
@@ -312,14 +318,32 @@
     "ok": true
   },
   "gpu_idle_at_end": true,
-  "known_issue_full_range_colour": {
-    "videos_with_mean_abs_diff_over_3": [
-      "bus.mp4",
-      "cows.mp4",
-      "dog.mp4",
-      "horsejump-high.mp4"
-    ],
-    "note": "nv12_to_rgb_chw applies the limited-range BT.601 matrix to every stream; full-range (yuvj420p) sources come out with stretched contrast vs OpenCV."
-  },
-  "all_ok": true
+  "findings": [
+    {
+      "video": "bus.mp4",
+      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "range": "full",
+      "mean_abs_diff_vs_cv2": 5.462228412454463
+    },
+    {
+      "video": "cows.mp4",
+      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "range": "full",
+      "mean_abs_diff_vs_cv2": 6.355753913521587
+    },
+    {
+      "video": "dog.mp4",
+      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "range": "full",
+      "mean_abs_diff_vs_cv2": 6.924890249587995
+    },
+    {
+      "video": "horsejump-high.mp4",
+      "finding": "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX",
+      "range": "full",
+      "mean_abs_diff_vs_cv2": 10.661581950949778
+    }
+  ],
+  "all_ok_except_colour": true,
+  "all_ok": false
 }
