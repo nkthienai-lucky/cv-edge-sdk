@@ -456,10 +456,10 @@ def check_ffmpeg_nvdec(video: str) -> dict[str, Any]:
             code = exc.code_str
     finally:
         src2.close()
-    out.update(_ffmpeg_nv12_colour(video))
     out["kill_midstream_error_code"] = code
     out["kill_midstream_frames_before_error"] = got
     out["kill_midstream_sec"] = round(time.perf_counter() - t0, 2)
+    out.update(_ffmpeg_nv12_colour(video))
     leftovers = subprocess.run(
         ["pgrep", "-f", f"ffmpeg.*{Path(video).name}"], capture_output=True, text=True, check=False
     ).stdout.split()
