@@ -88,9 +88,15 @@ class ZeroCopyNvdecMultiSource:
     ``"full"``, ``"auto"``, or a ``{cam_id: setting}`` mapping, missing cameras ``"limited"``)
     decides which cameras are full range; ``"auto"`` probes local files with ``ffprobe``
     (``color_range=pc`` or ``yuvj*``) and uses limited with a ``CV_INGEST_004`` warning when
-    unknown. The result is exposed as ``full_range_by_cam`` / ``color_range_by_cam``; pass
-    ``full_range=...`` to the ``nv12_triton`` kernels (and the TensorRT / Re-ID entry points)
-    for those cameras. Slot data itself stays raw NV12.
+    unknown. ``color_range`` only applies to the NV12-native path (``use_nv12_native=True`` with
+    Triton available): with ``use_nv12_native=False`` NVDEC returns RGB, honours only the
+    stream's own range tag (an untagged full-range stream is expanded as limited range), logs
+    ``nvdec_color_range_ignored_rgb_path`` (``CV_INGEST_004``) once if a camera asked for
+    anything but ``"limited"``, and ``full_range_by_cam`` reports False.
+
+    On the NV12 path the result is exposed as ``full_range_by_cam`` / ``color_range_by_cam``;
+    pass ``full_range=...`` to the ``nv12_triton`` kernels (and the TensorRT / Re-ID entry
+    points) for those cameras. Slot data itself stays raw NV12.
 
     Growth limit
     ------------
@@ -217,9 +223,14 @@ class ZeroCopyNvdecMultiSource:
                         f"(cam {cid}): {type(exc).__name__}: {reason}",
                         details={"source_uri": describe_source_uri(uri), "cam_id": cid},
                     ) from None
+                # On the RGB path (use_nv12_native=False) NVDEC converts to RGB itself, so there
+                # is no NV12 for ``full_range`` to apply to: never probe, always report False.
                 self._full_range.append(
                     resolve_full_range(
-                        range_settings[cam_idx], uri, cam_id=cid, logger=self._logger
+                        range_settings[cam_idx] if self._use_nv12_native else "limited",
+                        uri,
+                        cam_id=cid,
+                        logger=self._logger,
                     )
                 )
                 md = dec.get_stream_metadata()
@@ -239,6 +250,23 @@ class ZeroCopyNvdecMultiSource:
         except BaseException:
             self.close()
             raise
+
+        ignored = [
+            f"{cid}={st}"
+            for cid, st in zip(self._cam_ids, range_settings, strict=True)
+            if st != "limited"
+        ]
+        if ignored and not self._use_nv12_native:
+            self._logger.warning(
+                "nvdec_color_range_ignored_rgb_path",
+                error_code="CV_INGEST_004",
+                context={
+                    "cameras": ignored,
+                    "reason": "use_nv12_native=False (or triton missing): NVDEC outputs RGB and "
+                    "honours only the stream's own range tag; an untagged full-range stream is "
+                    "expanded as limited range. Use the NV12-native path for color_range.",
+                },
+            )
 
         n_cams = len(self._cam_ids)
         self._cam_frame_idx: list[int] = [0] * n_cams

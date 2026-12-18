@@ -1245,15 +1245,9 @@ class TrtTensorRunner:
                         if hasattr(t_dev, "record_stream"):
                             t_dev.record_stream(exec_stream)
                         norm_frames.append(t_dev)
-                    if isinstance(nv12_full_range, bool):
-                        per_frame_full = [nv12_full_range] * len(norm_frames)
-                    else:
-                        per_frame_full = [bool(f) for f in nv12_full_range]
-                        if len(per_frame_full) != len(norm_frames):
-                            raise ValueError(
-                                f"nv12_full_range has {len(per_frame_full)} flags for "
-                                f"{len(norm_frames)} frames"
-                            )
+                    from cv_edge_sdk.inference.nv12_triton import normalize_full_range_flags
+
+                    per_frame_full = normalize_full_range_flags(nv12_full_range, len(norm_frames))
                     batch_full = False
                     if all_nv12:
                         from cv_edge_sdk.inference.nv12_triton import nv12_unify_range

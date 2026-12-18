@@ -689,6 +689,18 @@ def nv12_full_to_limited(nv12_u8: Any) -> Any:
     return out
 
 
+def normalize_full_range_flags(full_range_flags: Any, n: int) -> list[bool]:
+    """Expand ``bool`` / ``np.bool_`` / per-frame sequence of flags into ``n`` plain bools."""
+    import numpy as np
+
+    if isinstance(full_range_flags, bool | np.bool_):
+        return [bool(full_range_flags)] * n
+    flags = [bool(f) for f in full_range_flags]
+    if len(flags) != n:
+        raise ValueError(f"expected {n} full_range flags, got {len(flags)}")
+    return flags
+
+
 def nv12_unify_range(frames: Any, full_range_flags: Any) -> tuple[list[Any], bool]:
     """Return ``(frames, full_range)`` so one kernel flag is valid for every frame.
 
@@ -697,13 +709,9 @@ def nv12_unify_range(frames: Any, full_range_flags: Any) -> tuple[list[Any], boo
     and the returned flag is False.
     """
     frames_l = list(frames)
-    if isinstance(full_range_flags, bool):
-        return frames_l, full_range_flags
-    flags = [bool(f) for f in full_range_flags]
-    if len(flags) != len(frames_l):
-        raise ValueError(f"expected {len(frames_l)} full_range flags, got {len(flags)}")
+    flags = normalize_full_range_flags(full_range_flags, len(frames_l))
     if all(flags):
-        return frames_l, True
+        return frames_l, bool(frames_l)
     if not any(flags):
         return frames_l, False
     return [nv12_full_to_limited(f) if fl else f for f, fl in zip(frames_l, flags, strict=True)], (

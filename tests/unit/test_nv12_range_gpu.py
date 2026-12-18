@@ -141,3 +141,17 @@ def test_default_is_limited_range_and_unchanged() -> None:
     assert torch.equal(default, explicit)
     host = cv2.cvtColor(nv12.cpu().numpy(), cv2.COLOR_YUV2RGB_NV12)
     assert _mad(default.permute(1, 2, 0).cpu().numpy(), host) < 1.5
+
+
+def test_normalize_full_range_flags_accepts_bool_numpy_bool_and_sequences() -> None:
+    f = nv.normalize_full_range_flags
+    assert f(True, 3) == [True, True, True]
+    assert f(np.bool_(False), 2) == [False, False]
+    assert f(np.array([True, False]), 2) == [True, False]
+    assert f([True, False, True], 3) == [True, False, True]
+    assert all(type(x) is bool for x in f(np.array([True, False]), 2))
+    with pytest.raises(ValueError, match="flags"):
+        f([True], 2)
+    nv12 = torch.from_numpy(_nv12_from_rgb(_smooth_rgb(), full_range=True))
+    _frames, flag = nv.nv12_unify_range([nv12, nv12], np.bool_(True))
+    assert flag is True

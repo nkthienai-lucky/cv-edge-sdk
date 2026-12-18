@@ -37,7 +37,7 @@ import numpy as np
 
 # Mean |RGB diff| allowed between the Triton NV12->RGB kernel (with the range resolved by
 # ``color_range="auto"``) and OpenCV's decode of the same file: measured 0.47 limited-range,
-# ~0.6 full-range (``yuvj420p``); the GPU 1080p -> 832x480 resize case is checked with 3.0.
+# 0.12-0.15 full-range (``yuvj420p``); the GPU 1080p -> 832x480 resize case is checked with 3.0.
 COLOUR_TOL_LIMITED = 1.5
 FAILURE_CASE_TIMEOUT_SEC = 90.0
 

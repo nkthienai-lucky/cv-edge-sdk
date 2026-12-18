@@ -46,6 +46,8 @@ def probe_color_range(
     """Probe a local file with ``ffprobe``; ``None`` if ffprobe is missing, fails or is unsure."""
     if shutil.which(ffprobe_bin) is None:
         return None
+    if path.startswith("-"):
+        path = "./" + path  # never let a file name be parsed as an ffprobe option
     try:
         out = subprocess.run(
             [
@@ -128,15 +130,23 @@ def resolve_full_range(
     return found == "full"
 
 
+_Y_FULL_TO_LIMITED = np.clip(np.arange(256) * (219.0 / 255.0) + 16.5, 0, 255).astype(np.uint8)
+_C_FULL_TO_LIMITED = np.clip((np.arange(256) - 128.0) * (224.0 / 255.0) + 128.5, 0, 255).astype(
+    np.uint8
+)
+
+
 def nv12_full_to_limited_np(nv12: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
     """Return a limited-range copy of a full-range ``(H*3//2, W)`` uint8 NV12 array.
 
     Y -> 16 + Y*219/255 and U/V -> 128 + (U/V-128)*224/255, so limited-range-only consumers
-    (``cv2.COLOR_YUV2BGR_NV12``) render full-range sources correctly.
+    (``cv2.COLOR_YUV2BGR_NV12``) render full-range sources correctly. Two 256-entry lookup
+    tables (``cv2.LUT``), not float maths: much cheaper per frame.
     """
+    import cv2
+
     h = (int(nv12.shape[0]) * 2) // 3
-    f = nv12.astype(np.float32)
     out = np.empty_like(nv12)
-    out[:h] = np.clip(f[:h] * (219.0 / 255.0) + 16.5, 0, 255).astype(np.uint8)
-    out[h:] = np.clip((f[h:] - 128.0) * (224.0 / 255.0) + 128.5, 0, 255).astype(np.uint8)
+    out[:h] = cv2.LUT(np.ascontiguousarray(nv12[:h]), _Y_FULL_TO_LIMITED)
+    out[h:] = cv2.LUT(np.ascontiguousarray(nv12[h:]), _C_FULL_TO_LIMITED)
     return out

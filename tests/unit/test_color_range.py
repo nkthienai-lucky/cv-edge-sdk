@@ -151,3 +151,31 @@ def test_ffmpeg_nvdec_source_range_defaults_and_validation() -> None:
     assert FFmpegNvdecSource("a.mp4").full_range is False
     with pytest.raises(ValueError, match="color_range"):
         FFmpegNvdecSource("a.mp4", color_range="pc")  # type: ignore[arg-type]
+
+
+def test_probe_never_lets_a_leading_dash_file_name_become_an_option(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cr.shutil, "which", lambda _b: "/usr/bin/ffprobe")
+    seen: list[str] = []
+
+    def fake_run(cmd: list[str], **_k: Any) -> Any:
+        seen.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="pix_fmt=yuv420p\n")
+
+    monkeypatch.setattr(cr.subprocess, "run", fake_run)
+    assert cr.probe_color_range("-dash.mp4") == "limited"
+    assert seen == ["./-dash.mp4"]
+
+
+def test_nv12_lut_remap_equals_the_float_formula() -> None:
+    import numpy as np
+
+    rng = np.random.default_rng(3)
+    nv12 = rng.integers(0, 256, (6 * 3 // 2 * 4, 8), dtype=np.uint8)
+    h = nv12.shape[0] * 2 // 3
+    f = nv12.astype(np.float32)
+    ref = np.empty_like(nv12)
+    ref[:h] = np.clip(f[:h] * (219.0 / 255.0) + 16.5, 0, 255).astype(np.uint8)
+    ref[h:] = np.clip((f[h:] - 128.0) * (224.0 / 255.0) + 128.5, 0, 255).astype(np.uint8)
+    assert np.array_equal(cr.nv12_full_to_limited_np(nv12), ref)
