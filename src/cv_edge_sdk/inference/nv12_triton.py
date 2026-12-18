@@ -121,7 +121,7 @@ def _get_nv12_triton_kernels() -> tuple[Any, ...] | None:
             tl.store(base_out + hw + offs, g, mask=mask)
             tl.store(base_out + 2 * hw + offs, b, mask=mask)
 
-        @triton.jit
+        @triton.jit  # type: ignore[untyped-decorator]
         def _nv12_sample_and_store_rgb_device(  # type: ignore[no-untyped-def]
             src_base,
             src_h,

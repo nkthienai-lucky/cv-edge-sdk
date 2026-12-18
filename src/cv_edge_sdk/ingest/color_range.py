@@ -76,7 +76,7 @@ def normalize_color_range_spec(spec: ColorRangeSpec, cam_ids: list[str]) -> list
     if isinstance(spec, str):
         if spec not in _VALID:
             raise ValueError(f"color_range must be one of {_VALID}, got {spec!r}")
-        return [spec] * len(cam_ids)  # type: ignore[list-item]
+        return [spec] * len(cam_ids)
     unknown = set(spec) - set(cam_ids)
     if unknown:
         raise ValueError(f"color_range mapping has unknown camera ids: {sorted(unknown)}")
