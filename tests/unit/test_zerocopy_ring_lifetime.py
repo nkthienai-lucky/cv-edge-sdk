@@ -446,3 +446,36 @@ def test_early_eos_skipped_when_header_frame_count_unknown() -> None:
             return types.SimpleNamespace(average_fps=30.0, num_frames=0, width=_W, height=_H)
 
     assert _eos_events(_NoCount) == []
+
+
+def test_color_range_defaults_to_limited_for_every_camera() -> None:
+    with _source(2) as source:
+        assert source.full_range_by_cam == {"c0": False, "c1": False}
+        assert source.color_range_by_cam == {"c0": "limited", "c1": "limited"}
+
+
+def test_color_range_global_and_per_camera_mapping() -> None:
+    with _source(2, color_range="full") as source:
+        assert source.color_range_by_cam == {"c0": "full", "c1": "full"}
+    with _source(2, color_range={"c1": "full"}) as source:
+        assert source.full_range_by_cam == {"c0": False, "c1": True}
+
+
+def test_color_range_auto_uses_ffprobe_result_and_warns_when_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cv_edge_sdk.ingest import color_range as cr
+
+    answers = {"0.mp4": "full", "1.mp4": None}
+    monkeypatch.setattr(cr, "probe_color_range", lambda p, **_k: answers[p])
+    log = _RecordingLogger()
+    with _source(2, color_range="auto", logger=log) as source:  # type: ignore[arg-type]
+        assert source.color_range_by_cam == {"c0": "full", "c1": "limited"}
+    warned = [kw for msg, kw in log.events if msg == "nvdec_color_range_unknown_using_limited"]
+    assert [w["cam_id"] for w in warned] == ["c1"]
+    assert warned[0]["error_code"] == "CV_INGEST_004"
+
+
+def test_invalid_color_range_is_rejected_before_any_decoder_is_opened() -> None:
+    with pytest.raises(ValueError, match="color_range"), _source(1, color_range="pc"):
+        pass

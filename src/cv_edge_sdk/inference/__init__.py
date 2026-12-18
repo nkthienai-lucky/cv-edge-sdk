@@ -18,9 +18,11 @@ from cv_edge_sdk.inference.nv12_triton import (
     is_triton_nv12_available,
     nv12_batch_letterbox_chw,
     nv12_batch_to_rgb_scaled,
+    nv12_full_to_limited,
     nv12_resize_gpu,
     nv12_roi_crop_norm_gpu,
     nv12_to_rgb_chw,
+    nv12_unify_range,
 )
 from cv_edge_sdk.inference.onnx import OnnxTensorRunner
 from cv_edge_sdk.inference.openvino import OpenVinoTensorRunner
@@ -57,9 +59,11 @@ __all__ = [
     "normalize_tensor_shape",
     "nv12_batch_letterbox_chw",
     "nv12_batch_to_rgb_scaled",
+    "nv12_full_to_limited",
     "nv12_resize_gpu",
     "nv12_roi_crop_norm_gpu",
     "nv12_to_rgb_chw",
+    "nv12_unify_range",
     "postprocess_boxes_packed",
     "read_sidecar_meta",
     "sha256_file",

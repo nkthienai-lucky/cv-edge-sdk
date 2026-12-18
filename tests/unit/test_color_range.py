@@ -1,0 +1,129 @@
+"""CPU-only tests for NVDEC colour-range selection (no torch, no GPU)."""
+
+from __future__ import annotations
+
+import subprocess
+from typing import Any
+
+import pytest
+
+from cv_edge_sdk.ingest import color_range as cr
+
+
+class _Log:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, Any]]] = []
+
+    def warning(self, msg: str, **kw: Any) -> bool:
+        self.events.append((msg, kw))
+        return True
+
+
+@pytest.mark.parametrize(
+    ("pix_fmt", "rng", "expected"),
+    [
+        ("yuvj420p", "pc", "full"),
+        ("yuvj420p", "", "full"),
+        ("yuv420p", "pc", "full"),
+        ("yuv420p", "tv", "limited"),
+        ("yuv420p", "", "limited"),
+        ("", "tv", "limited"),
+        ("", "", None),
+        (" YUVJ420P ", "", "full"),
+    ],
+)
+def test_classify_color_range(pix_fmt: str, rng: str, expected: str | None) -> None:
+    assert cr.classify_color_range(pix_fmt, rng) == expected
+
+
+def test_normalize_spec_global_and_mapping() -> None:
+    assert cr.normalize_color_range_spec("full", ["a", "b"]) == ["full", "full"]
+    assert cr.normalize_color_range_spec({"b": "auto"}, ["a", "b"]) == ["limited", "auto"]
+
+
+@pytest.mark.parametrize("bad", ["rgb", "", "FULL"])
+def test_normalize_spec_rejects_unknown_global(bad: str) -> None:
+    with pytest.raises(ValueError, match="color_range"):
+        cr.normalize_color_range_spec(bad, ["a"])  # type: ignore[arg-type]
+
+
+def test_normalize_spec_rejects_unknown_camera_and_bad_value() -> None:
+    with pytest.raises(ValueError, match="unknown camera"):
+        cr.normalize_color_range_spec({"zzz": "full"}, ["a"])
+    with pytest.raises(ValueError, match="color_range"):
+        cr.normalize_color_range_spec({"a": "pc"}, ["a"])  # type: ignore[dict-item]
+
+
+def test_explicit_settings_never_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("probe must not run")
+
+    monkeypatch.setattr(cr, "probe_color_range", boom)
+    log = _Log()
+    assert cr.resolve_full_range("limited", "a.mp4", cam_id="c", logger=log) is False  # type: ignore[arg-type]
+    assert cr.resolve_full_range("full", "a.mp4", cam_id="c", logger=log) is True  # type: ignore[arg-type]
+    assert log.events == []
+
+
+@pytest.mark.parametrize(("probed", "expected"), [("full", True), ("limited", False)])
+def test_auto_uses_probe_result(
+    monkeypatch: pytest.MonkeyPatch, probed: str, expected: bool
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(cr, "probe_color_range", lambda p, **_k: seen.append(p) or probed)
+    log = _Log()
+    assert cr.resolve_full_range("auto", "file:///v/a.mp4", cam_id="c", logger=log) is expected  # type: ignore[arg-type]
+    assert seen == ["/v/a.mp4"]
+    assert log.events == []
+
+
+def test_auto_unknown_falls_back_to_limited_with_cv_ingest_004_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cr, "probe_color_range", lambda *_a, **_k: None)
+    log = _Log()
+    assert cr.resolve_full_range("auto", "a.mp4", cam_id="front", logger=log) is False  # type: ignore[arg-type]
+    ((msg, kw),) = log.events
+    assert msg == "nvdec_color_range_unknown_using_limited"
+    assert kw["error_code"] == "CV_INGEST_004"
+    assert kw["cam_id"] == "front"
+
+
+def test_auto_never_probes_network_uri_and_never_logs_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("network URIs must not be passed to ffprobe")
+
+    monkeypatch.setattr(cr, "probe_color_range", boom)
+    log = _Log()
+    uri = "rtsp://user:s3cret@cam.example:554/s?key=abc"
+    assert cr.resolve_full_range("auto", uri, cam_id="c", logger=log) is False  # type: ignore[arg-type]
+    ((_, kw),) = log.events
+    assert "s3cret" not in repr(kw) and "key=abc" not in repr(kw)
+    assert kw["error_code"] == "CV_INGEST_004"
+
+
+def test_probe_color_range_parses_ffprobe_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cr.shutil, "which", lambda _b: "/usr/bin/ffprobe")
+
+    def fake_run(cmd: list[str], **_k: Any) -> Any:
+        assert cmd[-1] == "x.mp4"
+        return subprocess.CompletedProcess(cmd, 0, stdout="pix_fmt=yuv420p\ncolor_range=pc\n")
+
+    monkeypatch.setattr(cr.subprocess, "run", fake_run)
+    assert cr.probe_color_range("x.mp4") == "full"
+
+
+def test_probe_color_range_missing_binary_or_failure_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cr.shutil, "which", lambda _b: None)
+    assert cr.probe_color_range("x.mp4") is None
+    monkeypatch.setattr(cr.shutil, "which", lambda _b: "/usr/bin/ffprobe")
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise subprocess.TimeoutExpired("ffprobe", 10)
+
+    monkeypatch.setattr(cr.subprocess, "run", boom)
+    assert cr.probe_color_range("x.mp4") is None

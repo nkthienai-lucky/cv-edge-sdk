@@ -35,9 +35,9 @@ from typing import Any
 
 import numpy as np
 
-# Mean |RGB diff| allowed between the Triton NV12->RGB kernel and OpenCV's decode of the same
-# *limited-range* file (measured 0.47 on bus.mp4). Full-range (yuvj420p) content is reported,
-# not asserted: the kernel always applies the limited-range BT.601 matrix.
+# Mean |RGB diff| allowed between the Triton NV12->RGB kernel (with the range resolved by
+# ``color_range="auto"``) and OpenCV's decode of the same file: measured 0.47 limited-range,
+# ~0.6 full-range (``yuvj420p``); the GPU 1080p -> 832x480 resize case is checked with 3.0.
 COLOUR_TOL_LIMITED = 1.5
 FAILURE_CASE_TIMEOUT_SEC = 90.0
 
@@ -148,7 +148,12 @@ def check_correctness(
     shape_ok = True
     import cv2
 
-    with ZeroCopyNvdecMultiSource([("c0", video)], target_width=w, target_height=h) as src:
+    limited_default: list[float] = []
+    with ZeroCopyNvdecMultiSource(
+        [("c0", video)], target_width=w, target_height=h, color_range="auto"
+    ) as src:
+        resolved = src.color_range_by_cam["c0"]
+        full = src.full_range_by_cam["c0"]
         while True:
             res = src.read_batch()
             if res is None or res[0]["c0"] is None:
@@ -157,26 +162,36 @@ def check_correctness(
             shape_ok &= (
                 tuple(frame.shape) == ((h * 3) // 2, w) and str(frame.dtype) == "torch.uint8"
             )
-            rgb = nv12_to_rgb_chw(frame, scale=1.0, dtype=torch.uint8)
+            rgb = nv12_to_rgb_chw(frame, scale=1.0, dtype=torch.uint8, full_range=full)
             bgr = rgb.permute(1, 2, 0).flip(-1).cpu().numpy()
             if n < len(ref):
                 diffs.append(mean_abs_diff(bgr, ref[n]))
-                host = cv2.cvtColor(frame.cpu().numpy(), cv2.COLOR_YUV2BGR_NV12)
-                same_bytes.append(mean_abs_diff(bgr, host))
+                # Control: what the pre-color_range behaviour (always limited) would give.
+                rgb_lim = nv12_to_rgb_chw(frame, scale=1.0, dtype=torch.uint8, full_range=False)
+                bgr_lim = rgb_lim.permute(1, 2, 0).flip(-1).cpu().numpy()
+                limited_default.append(mean_abs_diff(bgr_lim, ref[n]))
+                if not full:
+                    host = cv2.cvtColor(frame.cpu().numpy(), cv2.COLOR_YUV2BGR_NV12)
+                    same_bytes.append(mean_abs_diff(bgr, host))
             n += 1
     rng = _ffprobe_range(video)
-    colour_ok = rng == "limited" and percentile_summary(diffs)["mean"] <= tol
+    # ``color_range="auto"`` must agree with the independent ffprobe classification here, and
+    # the picture must then match OpenCV's own decode of the same file.
+    colour_ok = rng in ("full", "limited") and resolved == rng
+    colour_ok = colour_ok and percentile_summary(diffs)["mean"] <= tol
     finding = None
-    if rng == "full":
-        finding = "FULL_RANGE_SOURCE_DECODED_WITH_LIMITED_RANGE_MATRIX"
-    elif rng == "unknown":
+    if rng == "unknown":
         finding = "RANGE_UNKNOWN_COLOUR_NOT_VERIFIED"
+    elif resolved != rng:
+        finding = "AUTO_RANGE_DISAGREES_WITH_FFPROBE"
     elif not colour_ok:
         finding = "COLOUR_DIFF_ABOVE_TOLERANCE"
     return {
         "video": Path(video).name,
         "target_wh": [w, h],
         "range": rng,
+        "color_range_resolved": resolved,
+        "mean_abs_diff_if_limited_matrix_forced": percentile_summary(limited_default),
         "cv2_frames": len(ref),
         "nvdec_frames": n,
         "frame_count_equal": n == len(ref),
@@ -187,6 +202,39 @@ def check_correctness(
         "colour_finding": finding,
         "ok": bool(n == len(ref) and shape_ok and colour_ok),
     }
+
+
+def bench_kernels(iters: int = 300) -> dict[str, Any]:
+    """ms/call of the NV12->RGB entry points on 4 stacked 480p frames, limited vs full range."""
+    import inspect
+
+    import torch
+
+    from cv_edge_sdk.inference import nv12_triton as nv
+
+    has_flag = "full_range" in inspect.signature(nv.nv12_batch_to_rgb_scaled).parameters
+    frames = torch.randint(0, 256, (4, 720, 854), dtype=torch.uint8, device="cuda")
+    out = torch.empty((4, 3, 480, 854), dtype=torch.float16, device="cuda")
+    lb = torch.empty((4, 3, 640, 640), dtype=torch.float16, device="cuda")
+    res: dict[str, Any] = {"iters": iters, "full_range_flag_available": has_flag}
+    modes = [("limited", {})] + ([("full", {"full_range": True})] if has_flag else [])
+    for mode, kw in modes:
+        for name, fn in (
+            ("batch_to_rgb_scaled", lambda kw=kw: nv.nv12_batch_to_rgb_scaled(frames, out, **kw)),
+            (
+                "letterbox_640",
+                lambda kw=kw: nv.nv12_batch_letterbox_chw(frames, 640, 640, out=lb, **kw),
+            ),
+        ):
+            for _ in range(20):
+                fn()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                fn()
+            torch.cuda.synchronize()
+            res[f"{name}_{mode}_ms"] = round((time.perf_counter() - t0) / iters * 1000, 4)
+    return res
 
 
 def bench_zero_copy(
@@ -639,6 +687,7 @@ def run_all(videos_dir: Path, batches: int) -> dict[str, Any]:
         report["bench_1080p_1_stream"] = bench_zero_copy([fhd], 1, batches, (832, 480))
         report["bench_1080p_4_streams"] = bench_zero_copy([fhd], 4, batches, (832, 480))
     report["correctness"] = correctness
+    report["bench_kernels"] = bench_kernels()
     report["bench_1_stream"] = bench_zero_copy(vids, 1, batches)
     report["bench_4_streams"] = bench_zero_copy(vids, 4, batches)
     report["motion_gate"] = bench_motion_gate(vids, 100)

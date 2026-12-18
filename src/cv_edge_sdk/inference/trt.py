@@ -1130,8 +1130,13 @@ class TrtTensorRunner:
         remap_class_ids: bool = False,
         pad_value: int = 114,
         ready_event: Any | None = None,
+        nv12_full_range: bool | Sequence[bool] = False,
     ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """True zero-copy GPU batched letterbox/inference from CUDA NV12 or RGB tensors."""
+        """True zero-copy GPU batched letterbox/inference from CUDA NV12 or RGB tensors.
+
+        ``nv12_full_range`` marks full-range (JPEG-range) NV12 inputs: one bool for all frames
+        or one per frame (``ZeroCopyNvdecMultiSource.full_range_by_cam``). Default is limited.
+        """
         n_frames = len(frames_cuda)
         if n_frames == 0:
             return []
@@ -1240,16 +1245,28 @@ class TrtTensorRunner:
                         if hasattr(t_dev, "record_stream"):
                             t_dev.record_stream(exec_stream)
                         norm_frames.append(t_dev)
+                    if isinstance(nv12_full_range, bool):
+                        per_frame_full = [nv12_full_range] * len(norm_frames)
+                    else:
+                        per_frame_full = [bool(f) for f in nv12_full_range]
+                        if len(per_frame_full) != len(norm_frames):
+                            raise ValueError(
+                                f"nv12_full_range has {len(per_frame_full)} flags for "
+                                f"{len(norm_frames)} frames"
+                            )
+                    batch_full = False
                     if all_nv12:
-                        nv12_tensors = norm_frames
+                        from cv_edge_sdk.inference.nv12_triton import nv12_unify_range
+
+                        nv12_tensors, batch_full = nv12_unify_range(norm_frames, per_frame_full)
                     elif nv12_tensors:
                         from cv_edge_sdk.inference.nv12_triton import nv12_to_rgb_chw
 
                         chw_tensors = [
-                            nv12_to_rgb_chw(t, scale=1.0, dtype=torch.uint8)
+                            nv12_to_rgb_chw(t, scale=1.0, dtype=torch.uint8, full_range=fl)
                             if t.ndim == 2
                             else (t if t.shape[0] == 3 else t.permute(2, 0, 1))
-                            for t in norm_frames
+                            for t, fl in zip(norm_frames, per_frame_full, strict=True)
                         ]
                     else:
                         chw_tensors = [
@@ -1316,7 +1333,9 @@ class TrtTensorRunner:
                         if all_nv12:
                             from cv_edge_sdk.inference.nv12_triton import nv12_batch_to_rgb_scaled
 
-                            nv12_batch_to_rgb_scaled(nv12_tensors, trt_in, scale=1.0 / 255.0)
+                            nv12_batch_to_rgb_scaled(
+                                nv12_tensors, trt_in, scale=1.0 / 255.0, full_range=batch_full
+                            )
                         else:
                             stacked = torch.stack(chw_tensors, dim=0)
                             trt_in.copy_(stacked)
@@ -1343,6 +1362,7 @@ class TrtTensorRunner:
                             pad_value=float(pad_value),
                             scale=1.0 / 255.0,
                             dtype=self._input_dtype,
+                            full_range=batch_full,
                         )
                         self._letterbox_key = None
                     else:
