@@ -620,7 +620,13 @@ def nv12_to_rgb_chw(
     scale: float = 1.0,
     dtype: Any | None = None,
 ) -> Any:
-    """Convert contiguous ``(H*3//2, W)`` uint8 NV12 tensor into ``(3, H, W)`` RGB."""
+    """Convert contiguous ``(H*3//2, W)`` uint8 NV12 tensor into ``(3, H, W)`` RGB.
+
+    Always applies the limited-range (studio swing, 16-235) BT.601 matrix. NVDEC returns raw
+    samples without range metadata, so full-range sources (``yuvj420p`` / JPEG range) come out
+    with stretched contrast (measured mean |diff| 5-11 vs OpenCV on four full-range demo
+    clips, 0.47 on the same clip re-encoded limited-range; see ``eval/smoke_nvdec.py``).
+    """
     h, w = _validate_nv12_dims(nv12_u8)
     import torch
 

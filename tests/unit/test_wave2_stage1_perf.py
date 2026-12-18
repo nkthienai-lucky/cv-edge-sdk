@@ -20,6 +20,7 @@ from cv_edge_sdk.ingest import (
     OpenCvVideoSource,
     ZeroCopyNvdecMultiSource,
 )
+from cv_edge_sdk.observability.errors import AppError
 
 
 class _FakeEvent:
@@ -641,9 +642,12 @@ def test_zerocopy_init_failure_and_single_cam_reconnect_recovery() -> None:
                 "PyNvVideoCodec": fail_nvc,
             },
         ),
-        pytest.raises(RuntimeError, match="nvdec open boom"),
+        pytest.raises(AppError, match="CV_INGEST_001") as open_err,
     ):
         ZeroCopyNvdecMultiSource([("c0", "rtsp://cam0/bad")])
+    # The original decoder exception is chained, not masked by close() in the error path.
+    assert isinstance(open_err.value.__cause__, RuntimeError)
+    assert "nvdec open boom" in str(open_err.value.__cause__)
 
     calls = 0
 
