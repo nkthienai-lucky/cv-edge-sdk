@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Trạng thái Milestone (`M0–M3`, `v0.2.0–v0.6.1`)
+## 1. Trạng thái Milestone (`M0–M3`, `v0.2.0–v0.6.2`)
 
 | Milestone | Phạm vi chính | Trạng thái | Điều kiện hoàn thành (Exit Gate) |
 |---|---|---|---|
@@ -19,6 +19,7 @@
 | **`v0.5.0`** | OpenVINO THROUGHPUT PPP pool + NNCF export + Rust YOLO decode (#29); `FFmpegCpuSource` + `SharedCpuFFmpegMultiSource` + `BatchCpuMotionGate` (#30); bounded Rayon pool + CMC static skips (#31); vectorized gallery `search_batch` + `quality_gate`/SHM IPC (#32) | **Done** (`95abee2`, tag `v0.5.0`) | PR #29, #30, #31, #32 merged, CI `python-cpu` + `rust-pyo3` SUCCESS trên cả 4 PR; không có artifact benchmark mới được commit |
 | **`v0.6.0`** | VA-API / QSV hardware decode + VPP scaling + scale elision (#34) | **Done** (`8d0694e`, tag `v0.6.0`) | PR #34 merged, CI `python-cpu` + `rust-pyo3` SUCCESS; không có artifact benchmark mới được commit |
 | **`v0.6.1`** | Khôi phục lazy import `cv2` và `cv_edge_sdk_rs` trong `reid` và `tracking` (#35) | **Done** (`efaccf3`, tag `v0.6.1`) | PR #35 merged, CI `python-cpu` + `rust-pyo3` SUCCESS |
+| **`v0.6.2`** | Sửa ingest từ PR #36 (`193b447`): NVDEC ring không còn ghi đè slot consumer còn giữ (`04593b2`) và giới hạn tăng ring bằng `max_ring_slots`, vượt giới hạn raise `CV_VRAM_001` (`d26e92b`, hợp đồng pinning ghi rõ tại `8e7621a`); FFmpeg bị crash/signal giữa luồng raise `CV_INGEST_002` thay vì báo EOF sạch (`ee90503`, `cee9d07`); URI đầu vào không còn lọt credential vào `CV_INGEST_001/002` (`c672c7e`, `c5c9361`); bổ sung `LESSONS.md` (`c4458e6`) và `STATUS.md` (`ddda448`) | **In review** (PR release `chore/release-v0.6.2`, chưa tag) | Test hồi quy: `tests/unit/test_zerocopy_ring_lifetime.py` (13 test), `tests/unit/test_ffmpeg_exit_status.py` (8 test); `./ops/verify.sh` PASS trên nhánh release (`208 passed, 2 skipped`, `mypy --strict` 46 files, `cargo test` 9 passed); không có artifact benchmark mới được commit |
 
 ---
 
